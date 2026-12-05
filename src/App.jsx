@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import * as FS from "./firestore.js";
 
 // Backend: Firestore (lihat src/firestore.js)
@@ -11,7 +11,122 @@ const DEFAULT_ASESMEN = [
   "Sumatif 5","Sumatif 6","Sumatif 7","Sumatif 8",
   "Asesmen Akhir Semester"
 ];
-const JENIS_SOAL_LENGKAP = ["Pilihan Ganda","Pilihan Ganda Kompleks","Benar/Salah Kompleks","Uraian/Esai"];
+const JENIS_SOAL_LENGKAP = ["Pilihan Ganda","Pilihan Ganda Kompleks","Benar/Salah Kompleks","Menjodohkan","Isian Singkat","Uraian/Esai"];
+
+// ============================================================
+// POIN DEFAULT & PENSKORAN — satu-satunya sumber kebenaran
+// (dipakai layar siswa, PDF siswa, PDF guru, dan koreksi guru)
+// ============================================================
+const POIN_DEFAULT = { "Pilihan Ganda":3, "Pilihan Ganda Kompleks":6, "Benar/Salah Kompleks":6, "Menjodohkan":6, "Isian Singkat":6, "Uraian/Esai":0 };
+const poinDefault = (jenis) => POIN_DEFAULT[jenis] ?? 0;
+const JENIS_LABEL = { "Pilihan Ganda":"PG", "Pilihan Ganda Kompleks":"PGK", "Benar/Salah Kompleks":"B/S", "Menjodohkan":"Jodoh", "Isian Singkat":"Isian", "Uraian/Esai":"Esai" };
+const safeJSON = (s, fb) => { try { const v = typeof s === "string" ? JSON.parse(s) : s; return v ?? fb; } catch { return fb; } };
+const bulat2 = (n) => Math.round(n * 100) / 100;
+
+// Apakah siswa sudah mengisi sesuatu pada soal ini?
+function adaJawaban(jwb) {
+  if (jwb === undefined || jwb === null) return false;
+  if (Array.isArray(jwb)) return jwb.some(v => String(v ?? "").trim() !== "");
+  return String(jwb).trim() !== "";
+}
+
+// Skor satu soal yang dinilai OTOMATIS. Isian Singkat & Uraian dikoreksi manual → null.
+// opsi/jawabanBenar boleh array ATAU string JSON.
+function skorOtomatis(jenis, { opsi, jawabanBenar, jawaban, point }) {
+  const pt = Number(point) || 0;
+  const opsiArr = safeJSON(opsi, []);
+  const benar = safeJSON(jawabanBenar, []);
+  const jwb = Array.isArray(jawaban) ? jawaban : (jawaban ? [jawaban] : []);
+  if (jenis === "Isian Singkat" || jenis === "Uraian/Esai") return null;
+  if (!adaJawaban(jwb)) return { dapat: 0, ket: "Tidak dijawab" };
+  if (jenis === "Pilihan Ganda") {
+    const ok = benar.length > 0 && jwb[0] === benar[0];
+    return { dapat: ok ? pt : 0, ket: ok ? "Benar" : "Salah" };
+  }
+  if (jenis === "Pilihan Ganda Kompleks") {
+    // Tanpa nilai parsial: poin penuh hanya jika SEMUA opsi sesuai kunci.
+    const ok = opsiArr.length > 0 && opsiArr.every(o => { const t = getOpsiText(o); return benar.includes(t) === jwb.includes(t); });
+    return { dapat: ok ? pt : 0, ket: ok ? "Benar" : "Salah (tidak sesuai kunci)" };
+  }
+  if (jenis === "Benar/Salah Kompleks" || jenis === "Menjodohkan") {
+    // Parsial: poin × (jumlah benar ÷ jumlah butir)
+    const jml = benar.length;
+    if (!jml) return { dapat: 0, ket: "Kunci belum lengkap" };
+    let skor = 0;
+    benar.forEach((jb, i) => { if (jwb[i] === jb) skor++; });
+    const dapat = bulat2(pt * skor / jml);
+    return { dapat, ket: jenis === "Menjodohkan" ? `${skor}/${jml} pasangan benar` : `${skor}/${jml} benar` };
+  }
+  return { dapat: 0, ket: "-" };
+}
+
+// Skor seluruh ujian di sisi siswa
+function hitungSkorUjian(soalList, jawaban) {
+  let poinOtomatis = 0, poinMaksOtomatis = 0, poinMaksIsian = 0, adaIsian = false, adaEsai = false;
+  const detail = [];
+  soalList.forEach((s, idx) => {
+    const pt = Number(s.point) || 0;
+    const jwb = jawaban[s.id];
+    const terjawab = adaJawaban(jwb);
+    if (s.jenisSoal === "Uraian/Esai") {
+      adaEsai = true;
+      detail.push({ no: idx + 1, jenis: "Esai", dapat: 0, max: pt, manual: true, ket: terjawab ? "Dijawab (menunggu koreksi)" : "Tidak dijawab" });
+      return;
+    }
+    if (s.jenisSoal === "Isian Singkat") {
+      adaIsian = true; poinMaksIsian += pt;
+      detail.push({ no: idx + 1, jenis: "Isian", dapat: 0, max: pt, manual: true, ket: terjawab ? "Dijawab (dikoreksi guru)" : "Tidak dijawab" });
+      return;
+    }
+    poinMaksOtomatis += pt;
+    const r = skorOtomatis(s.jenisSoal, { opsi: s.opsi, jawabanBenar: s.jawabanBenar, jawaban: jwb, point: pt });
+    poinOtomatis += r.dapat;
+    detail.push({ no: idx + 1, jenis: JENIS_LABEL[s.jenisSoal] || s.jenisSoal, dapat: r.dapat, max: pt, ket: r.ket });
+  });
+  poinOtomatis = bulat2(poinOtomatis);
+  // Nilai yang dilihat siswa: hanya dari soal otomatis (isian & uraian menunggu guru)
+  const nilai = poinMaksOtomatis > 0 ? Math.round((poinOtomatis / poinMaksOtomatis) * 100) : 0;
+  return { totalPoint: poinMaksOtomatis, didapatPoint: poinOtomatis, nilai, detail, adaEsai, adaIsian, poinOtomatis, poinMaksOtomatis, poinMaksIsian };
+}
+
+// Skor objektif (skala 100) yang disimpan di server: otomatis + isian yang dikoreksi guru
+function skorObjektifGabungan({ poinOtomatis = 0, poinMaksOtomatis = 0, poinMaksIsian = 0, dapatIsian = 0 }) {
+  const total = Number(poinMaksOtomatis) + Number(poinMaksIsian);
+  return total > 0 ? Math.round(((Number(poinOtomatis) + Number(dapatIsian)) / total) * 100) : 0;
+}
+
+// Kecocokan jawaban isian dengan kunci (hanya SARAN untuk guru; kunci alternatif dipisah "|")
+const normIsian = (s) => String(s ?? "").replace(/<[^>]+>/g, " ").toLowerCase().replace(/\s+/g, " ").trim();
+function cocokKunciIsian(jawaban, kunci) {
+  const j = normIsian(jawaban);
+  if (!j) return false;
+  return String(kunci ?? "").split("|").map(normIsian).filter(Boolean).includes(j);
+}
+
+// Kelompokkan soal berdasarkan stimulus bersama (untuk daftar pilihan di input soal)
+function daftarStimulusDariSoal(soalList) {
+  const map = new Map();
+  (soalList || []).forEach(s => {
+    if (!s.stimulusId || !(s.stimulus || "").trim()) return;
+    if (!map.has(s.stimulusId)) map.set(s.stimulusId, { id: s.stimulusId, judul: s.stimulusJudul || "", isi: s.stimulus, gambar: s.gambar || "", jumlah: 0 });
+    map.get(s.stimulusId).jumlah++;
+  });
+  return [...map.values()];
+}
+const teksPolos = (html) => String(html || "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+// Status koreksi isian singkat pada satu baris hasil ujian
+const isAdaEsai = (h) => h.adaEsai === "TRUE" || h.adaEsai === true || (h.jawabanEsai && h.jawabanEsai !== "" && h.jawabanEsai !== "[]");
+function statusIsian(h) {
+  const ada = h.adaIsian === "TRUE" || h.adaIsian === true;
+  if (!ada) return { ada: false };
+  const list = safeJSON(h.jawabanIsian, []);
+  const det = safeJSON(h.detailSkorIsian, {});
+  const selesai = list.length > 0 && Object.keys(det).length >= list.length;
+  const benar = list.filter((_, i) => Number(det[i]) === 1).length;
+  const poinDapat = list.reduce((a, it, i) => a + (Number(det[i]) === 1 ? Number(it.point) || 0 : 0), 0);
+  return { ada: true, selesai, benar, total: list.length, poinDapat };
+}
+const buatIdStimulus = () => "stim_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const GURU_PASSWORD = "guru123";
 const ADMIN_PASSWORD = "admin123";
 const DEMO_TOKEN = "UJIAN2024";
@@ -373,7 +488,7 @@ async function unduhPDF({ siswa, hasilAkhir, soalList, jawabanSiswa, namaGuru, n
   });
   y += 4;
   checkY(32);
-  const predikat = getKriteria(hasilAkhir.nilai);
+  const predikat = hasilAkhir.adaIsian ? "Nilai Sementara (soal otomatis)" : getKriteria(hasilAkhir.nilai);
   const nilaiRGB = hasilAkhir.nilai >= 75 ? [22,163,74] : hasilAkhir.nilai >= 50 ? [217,119,6] : [220,38,38];
   doc.setDrawColor(...nilaiRGB); doc.setLineWidth(0.8);
   doc.roundedRect(margin, y, colW, 28, 3, 3, "D");
@@ -382,7 +497,7 @@ async function unduhPDF({ siswa, hasilAkhir, soalList, jawabanSiswa, namaGuru, n
   doc.text(String(hasilAkhir.nilai), W / 2, y + 14, { align: "center" });
   doc.setFontSize(10); doc.text(predikat, W / 2, y + 21, { align: "center" });
   doc.setTextColor(100,100,100); doc.setFont("helvetica", "normal"); doc.setFontSize(8.5);
-  doc.text(`Point: ${hasilAkhir.didapatPoint} / ${hasilAkhir.totalPoint}`, W / 2, y + 27, { align: "center" });
+  doc.text(`${hasilAkhir.adaIsian ? "Poin otomatis" : "Point"}: ${hasilAkhir.didapatPoint} / ${hasilAkhir.totalPoint}`, W / 2, y + 27, { align: "center" });
   y += 33;
   checkY(14);
   doc.setTextColor(30,30,30);
@@ -408,8 +523,8 @@ async function unduhPDF({ siswa, hasilAkhir, soalList, jawabanSiswa, namaGuru, n
     doc.text(String(d.no), colX.no+4, y, { align:"center" });
     doc.text(d.jenis, colX.jenis+1, y);
     doc.text(d.ket, colX.ket+1, y);
-    if (d.dapat < d.max) doc.setTextColor(180,30,30);
-    doc.text(String(d.dapat), colX.dapat+cols.dapat/2, y, { align:"center" });
+    if (!d.manual && d.dapat < d.max) doc.setTextColor(180,30,30);
+    doc.text(d.manual ? "-" : String(d.dapat), colX.dapat+cols.dapat/2, y, { align:"center" });
     doc.setTextColor(30,30,30);
     doc.text(String(d.max), colX.maks+cols.maks/2, y, { align:"center" });
     y += 6.5;
@@ -417,7 +532,7 @@ async function unduhPDF({ siswa, hasilAkhir, soalList, jawabanSiswa, namaGuru, n
   checkY(8);
   doc.setFillColor(226,232,240); doc.rect(margin, y-4.5, colW, 7, "F");
   doc.setFont("helvetica","bold"); doc.setFontSize(8.5); doc.setTextColor(30,30,30);
-  doc.text("TOTAL", colX.ket+1, y);
+  doc.text(hasilAkhir.adaIsian ? "TOTAL (soal otomatis)" : "TOTAL", colX.ket+1, y);
   doc.text(String(hasilAkhir.didapatPoint), colX.dapat+cols.dapat/2, y, { align:"center" });
   doc.text(String(hasilAkhir.totalPoint), colX.maks+cols.maks/2, y, { align:"center" });
   y += 10;
@@ -489,6 +604,12 @@ async function unduhPDFGabungan({ h, namaGuru, nipGuru, kotaTTD, namaSekolah, bo
   rows.forEach(([k,v]) => { checkY(7); doc.setFont("helvetica","bold"); doc.text(k,margin+2,y); doc.setFont("helvetica","normal"); doc.text(`: ${v}`,margin+44,y); y+=6; });
   y+=4;
 
+  // Isian singkat (dikoreksi manual guru)
+  const isianList = safeJSON(h.jawabanIsian, []);
+  const detailIsian = safeJSON(h.detailSkorIsian, {});
+  const adaIsianP = h.adaIsian === "TRUE" || h.adaIsian === true;
+  const isianSelesai = isianList.length > 0 && Object.keys(detailIsian).length >= isianList.length;
+
   // Kotak nilai akhir
   const nilaiAkhir = (() => {
     const obj = Number(h.skorObjektif||0);
@@ -509,9 +630,9 @@ async function unduhPDFGabungan({ h, namaGuru, nipGuru, kotaTTD, namaSekolah, bo
   doc.text(String(nilaiAkhir), W/2, y+14, { align:"center" });
   doc.setFontSize(10); doc.text(predikat, W/2, y+21, { align:"center" });
   doc.setTextColor(100,100,100); doc.setFont("helvetica","normal"); doc.setFontSize(8.5);
-  const detailNilai = h.skorEsai!==""&&h.skorEsai!==undefined
+  const detailNilai = (h.skorEsai!==""&&h.skorEsai!==undefined
     ? `Obj: ${h.skorObjektif}  |  Esai: ${h.skorEsai}  |  Akhir: ${nilaiAkhir}`
-    : `Skor Objektif: ${h.skorObjektif}`;
+    : `Skor Objektif: ${h.skorObjektif}`) + (adaIsianP && !isianSelesai ? "  |  Isian belum dikoreksi" : "");
   doc.text(detailNilai, W/2, y+27, { align:"center" });
   y+=33;
 
@@ -521,6 +642,7 @@ async function unduhPDFGabungan({ h, namaGuru, nipGuru, kotaTTD, namaSekolah, bo
   doc.setFillColor(241,245,249); doc.rect(margin,y-5,colW,7,"F");
   doc.setFont("helvetica","bold"); doc.setFontSize(10);
   doc.text("HASIL OBJEKTIF", margin+2, y); y+=4;
+  let isianCounter = 0;
 
   let detailJawabanObj = {};
   try { detailJawabanObj = JSON.parse(h.detailJawaban||"{}"); } catch {}
@@ -541,17 +663,17 @@ async function unduhPDFGabungan({ h, namaGuru, nipGuru, kotaTTD, namaSekolah, bo
     let totalDapat=0, totalMaks=0;
     soalObjektif.forEach((d, i) => {
       checkY(7);
-      const opsiArr = (() => { try { return JSON.parse(d.opsi||"[]"); } catch { return []; } })();
-      const benarArr = (() => { try { return JSON.parse(d.jawabanBenar||"[]"); } catch { return []; } })();
-      const jwbSiswa = Array.isArray(d.jawaban) ? d.jawaban : (d.jawaban ? [d.jawaban] : []);
       const maks = Number(d.point)||0;
-      let dapat = 0;
-      if (d.jenis === "Pilihan Ganda") {
-        dapat = (benarArr.length>0 && jwbSiswa[0]===benarArr[0]) ? maks : 0;
-      } else if (d.jenis === "Pilihan Ganda Kompleks") {
-        if (benarArr.length>0) { const benar=jwbSiswa.filter(j=>benarArr.includes(j)).length; const salah=jwbSiswa.filter(j=>!benarArr.includes(j)).length; dapat=(salah===0 && benar===benarArr.length)?maks:0; }
-      } else if (d.jenis === "Benar/Salah Kompleks") {
-        if (benarArr.length>0) { const benar=jwbSiswa.filter((j,ii)=>j===benarArr[ii]).length; dapat=benar===benarArr.length?maks:benar>0?Math.round((benar/benarArr.length)*maks):0; }
+      let dapat = 0, ket = "", manualBelum = false;
+      if (d.jenis === "Isian Singkat") {
+        // Dikoreksi manual guru: Benar = poin penuh, Salah = 0
+        const st = detailIsian[isianCounter++];
+        if (st === undefined) { ket = "Belum dikoreksi"; manualBelum = true; }
+        else { dapat = Number(st) === 1 ? maks : 0; ket = dapat > 0 ? "Benar" : "Salah"; }
+      } else {
+        const r = skorOtomatis(d.jenis, { opsi: d.opsi, jawabanBenar: d.jawabanBenar, jawaban: d.jawaban, point: maks });
+        dapat = r.dapat;
+        ket = r.ket === "Tidak dijawab" ? "Tidak dijawab" : dapat >= maks ? "Benar" : dapat > 0 ? "Sebagian Benar" : "Salah";
       }
       totalDapat+=dapat; totalMaks+=maks;
       doc.setFillColor(...(i%2===0?[255,255,255]:[248,250,252]));
@@ -559,12 +681,11 @@ async function unduhPDFGabungan({ h, namaGuru, nipGuru, kotaTTD, namaSekolah, bo
       doc.setTextColor(30,30,30);
       doc.text(String(i+1), colX.no+4, y, { align:"center" });
       doc.text(d.jenis||"-", colX.jenis+1, y);
-      const ket = dapat>=maks ? "Benar" : dapat>0 ? "Sebagian Benar" : "Salah";
-      if (dapat<maks) doc.setTextColor(180,30,30); else doc.setTextColor(21,128,61);
+      if (manualBelum) doc.setTextColor(180,83,9); else if (dapat<maks) doc.setTextColor(180,30,30); else doc.setTextColor(21,128,61);
       doc.text(ket, colX.ket+1, y);
       doc.setTextColor(30,30,30);
-      if (dapat<maks) doc.setTextColor(180,30,30);
-      doc.text(String(dapat), colX.dapat+cols.dapat/2, y, { align:"center" });
+      if (!manualBelum && dapat<maks) doc.setTextColor(180,30,30);
+      doc.text(manualBelum ? "-" : String(dapat), colX.dapat+cols.dapat/2, y, { align:"center" });
       doc.setTextColor(30,30,30);
       doc.text(String(maks), colX.maks+cols.maks/2, y, { align:"center" });
       y+=6.5;
@@ -574,7 +695,7 @@ async function unduhPDFGabungan({ h, namaGuru, nipGuru, kotaTTD, namaSekolah, bo
     doc.setFillColor(226,232,240); doc.rect(margin,y-4.5,colW,7,"F");
     doc.setFont("helvetica","bold"); doc.setFontSize(8.5); doc.setTextColor(30,30,30);
     doc.text("TOTAL POIN", colX.ket+1, y);
-    doc.text(String(totalDapat), colX.dapat+cols.dapat/2, y, { align:"center" });
+    doc.text(String(bulat2(totalDapat)), colX.dapat+cols.dapat/2, y, { align:"center" });
     doc.text(String(totalMaks), colX.maks+cols.maks/2, y, { align:"center" });
     y+=8;
     // Skor objektif (sudah dikonversi ke 100)
@@ -591,6 +712,42 @@ async function unduhPDFGabungan({ h, namaGuru, nipGuru, kotaTTD, namaSekolah, bo
     doc.text("Skor Objektif", margin+4, y+5);
     doc.text(String(h.skorObjektif??"-"), W/2, y+5, { align:"center" });
     y+=12;
+  }
+
+  // Rincian isian singkat (jika ada)
+  if (adaIsianP && isianList.length > 0) {
+    checkY(20);
+    y+=2;
+    doc.setTextColor(30,30,30);
+    doc.setFillColor(241,245,249); doc.rect(margin,y-5,colW,8,"F");
+    doc.setFont("helvetica","bold"); doc.setFontSize(10);
+    doc.text("HASIL ISIAN SINGKAT", margin+2, y);
+    y+=8;
+    isianList.forEach((it, idx) => {
+      checkY(30);
+      const st = detailIsian[idx];
+      const label = st === undefined ? "Belum dikoreksi" : Number(st) === 1 ? `Benar (+${Number(it.point)||0})` : "Salah (0)";
+      doc.setFillColor(157,23,77); doc.rect(margin,y-5,colW,8,"F");
+      doc.setTextColor(255,255,255); doc.setFont("helvetica","bold"); doc.setFontSize(9);
+      doc.text(`Isian ${idx+1}`, margin+3, y);
+      doc.text(label, W-margin-3, y, { align:"right" });
+      y+=8;
+      const soalTxt = String(it.soal||"").replace(/<[^>]+>/g," ").replace(/\s+/g," ").trim();
+      doc.setTextColor(30,30,30); doc.setFont("helvetica","normal"); doc.setFontSize(8.5);
+      doc.splitTextToSize(soalTxt||"-", colW-4).forEach(l => { checkY(5); doc.text(l,margin+3,y); y+=5; });
+      if (it.kunci) {
+        checkY(6);
+        doc.setFont("helvetica","bold"); doc.setFontSize(8); doc.setTextColor(21,128,61);
+        doc.text("Kunci: " + String(it.kunci).replace(/\s*\|\s*/g," / "), margin+3, y); y+=5;
+      }
+      checkY(6);
+      doc.setFont("helvetica","bold"); doc.setFontSize(8); doc.setTextColor(146,64,14);
+      doc.text("Jawaban Siswa:", margin+3, y);
+      doc.setFont("helvetica","normal"); doc.setTextColor(40,40,40);
+      doc.splitTextToSize(it.jawaban||"(tidak dijawab)", colW-40).forEach((l, li) => { if (li>0) { y+=5; checkY(5); } doc.text(l, margin+30, y); });
+      y+=6;
+      doc.setDrawColor(200,200,200); doc.setLineWidth(0.2); doc.line(margin,y,W-margin,y); y+=5;
+    });
   }
 
   // Tabel uraian (jika ada)
@@ -1153,6 +1310,10 @@ function TabMapel({ scriptUrl, addToast, mapelList, setMapelList, asesmenList, s
             jawabanBenar: s.jawabanBenar || "[]",
             point: Number(s.point) || 0,
             jawabanReferensi: s.jawabanReferensi || "",
+            pilihan: s.pilihan || "[]",
+            stimulus: s.stimulus || "",
+            stimulusJudul: s.stimulusJudul || "",
+            stimulusId: s.stimulusId || "",
           }, ns);
           if (d.status === "success") { sukses++; FS.updateSoalCounter(1, ns); }
           else gagal++;
@@ -2119,6 +2280,172 @@ function ImageInserter({ gambar, setGambar, addToast }) {
   );
 }
 
+// ============================================================
+// HELPER & KOMPONEN GURU: MENJODOHKAN + STIMULUS
+// ============================================================
+const jodohKosong = () => ({ premis: ["", "", ""], pilihan: ["", "", "", ""], kunciIdx: [-1, -1, -1] });
+const stimKosong = () => ({ id: "", judul: "", isi: "", terapkanSemua: true });
+
+// Dari soal tersimpan → state editor menjodohkan
+function parseMenjodohkan(s) {
+  const premis = safeJSON(s.opsi, []).map(getOpsiText);
+  const pilihan = safeJSON(s.pilihan, []).map(getOpsiText);
+  const benar = safeJSON(s.jawabanBenar, []);
+  const kunciIdx = premis.map((_, i) => pilihan.findIndex(p => p === benar[i]));
+  if (premis.length < 3 || pilihan.length < premis.length) return jodohKosong();
+  return { premis, pilihan, kunciIdx };
+}
+
+// State editor menjodohkan → payload tersimpan (atau pesan error)
+function bangunMenjodohkan(v) {
+  const premis = v.premis.map(x => String(x || "").trim());
+  const pilihan = v.pilihan.map(x => String(x || "").trim());
+  if (premis.length < 3 || premis.length > 4) return { error: "Menjodohkan harus punya 3–4 premis." };
+  if (premis.some(x => !x)) return { error: "Semua premis harus diisi (hapus baris yang tidak dipakai)." };
+  if (pilihan.length < premis.length) return { error: "Jumlah pilihan tidak boleh kurang dari jumlah premis." };
+  if (pilihan.some(x => !x)) return { error: "Semua pilihan jawaban harus diisi (hapus baris yang tidak dipakai)." };
+  if (new Set(pilihan.map(x => x.toLowerCase())).size !== pilihan.length) return { error: "Ada pilihan jawaban yang sama persis. Setiap pilihan harus berbeda." };
+  if (v.kunciIdx.some(k => k < 0 || k >= pilihan.length)) return { error: "Tentukan pasangan benar untuk setiap premis." };
+  if (new Set(v.kunciIdx).size !== v.kunciIdx.length) return { error: "Satu pilihan hanya boleh dipasangkan ke satu premis." };
+  return {
+    opsi: JSON.stringify(premis),
+    pilihan: JSON.stringify(pilihan),
+    jawabanBenar: JSON.stringify(v.kunciIdx.map(k => pilihan[k])),
+  };
+}
+
+// Setelah soal tersimpan: kalau teks stimulus bersama diubah dan guru memilih "terapkan ke semua"
+async function sinkronStimulus({ stim, daftar, mapel, asesmen, ns }) {
+  if (!stim.id || !stim.terapkanSemua) return 0;
+  const asli = daftar.find(d => d.id === stim.id);
+  if (!asli || (asli.judul === stim.judul && asli.isi === stim.isi)) return 0;
+  const r = await FS.updateStimulusGrup({ mapel, asesmen, stimulusId: stim.id, stimulus: stim.isi, stimulusJudul: stim.judul }, ns);
+  return r.status === "success" ? r.diperbarui : 0;
+}
+
+// Validasi + bentuk field stimulus untuk disimpan
+function bentukFieldStimulus(stim) {
+  if (!stim || !stim.id) return { ok: true, stimulusId: "", stimulus: "", stimulusJudul: "" };
+  if (!teksPolos(stim.isi)) return { ok: false, error: "Isi stimulus masih kosong. Isi teksnya, atau pilih “Tanpa stimulus”." };
+  return { ok: true, stimulusId: stim.id, stimulus: stim.isi, stimulusJudul: (stim.judul || "").trim() };
+}
+
+function MenjodohkanEditor({ value, onChange }) {
+  const { premis, pilihan, kunciIdx } = value;
+  const MIN_P = 3, MAX_P = 4, MAX_PIL = 6;
+  const set = (patch) => onChange({ ...value, ...patch });
+  const huruf = (i) => String.fromCharCode(97 + i);
+  const potong = (t) => { const x = String(t || "").trim(); return x ? (x.length > 28 ? x.slice(0, 28) + "…" : x) : "(kosong)"; };
+  const setP = (i, v) => { const a = [...premis]; a[i] = v; set({ premis: a }); };
+  const setPil = (i, v) => { const a = [...pilihan]; a[i] = v; set({ pilihan: a }); };
+  const setK = (i, k) => { const a = [...kunciIdx]; a[i] = k; set({ kunciIdx: a }); };
+  const tambahP = () => {
+    if (premis.length >= MAX_P) return;
+    set({ premis: [...premis, ""], kunciIdx: [...kunciIdx, -1], pilihan: pilihan.length < premis.length + 1 ? [...pilihan, ""] : pilihan });
+  };
+  const hapusP = (i) => { if (premis.length <= MIN_P) return; set({ premis: premis.filter((_, x) => x !== i), kunciIdx: kunciIdx.filter((_, x) => x !== i) }); };
+  const tambahPil = () => { if (pilihan.length < MAX_PIL) set({ pilihan: [...pilihan, ""] }); };
+  const hapusPil = (i) => {
+    if (pilihan.length <= premis.length) return;
+    set({ pilihan: pilihan.filter((_, x) => x !== i), kunciIdx: kunciIdx.map(k => k === i ? -1 : k > i ? k - 1 : k) });
+  };
+  const terpakai = kunciIdx.filter(k => k >= 0);
+  const adaGanda = terpakai.length !== new Set(terpakai).size;
+  const kotak = "w-full border-2 border-slate-200 px-3 py-2 text-sm focus:outline-none focus:border-blue-500 rounded-none";
+  return (
+    <div className="space-y-3">
+      <div className="p-3 text-xs" style={{ background: "#ecfeff", border: "1px solid #67e8f9", borderLeft: "4px solid #0e7490", color: "#0e7490" }}>
+        <p className="font-bold mb-0.5">🔗 Menjodohkan</p>
+        <p>Isi 3–4 <strong>premis</strong> (kiri) dan pilihan jawaban (kanan). Pilihan boleh lebih banyak dari premis sebagai pengecoh. Satu pilihan hanya untuk satu premis. Pilih pasangan benar di samping tiap premis.</p>
+      </div>
+      <div className="grid md:grid-cols-2 gap-4">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-bold uppercase tracking-wide" style={{ color: "#003082" }}>Premis ({premis.length}/{MAX_P})</p>
+            {premis.length < MAX_P && <button type="button" onClick={tambahP} className="text-xs px-2 py-1 font-medium" style={{ background: "#eff6ff", color: "#003082", border: "1px solid #93c5fd" }}>+ Premis</button>}
+          </div>
+          {premis.map((p, i) => (
+            <div key={i} className="p-2 space-y-1.5" style={{ background: "#f8fafc", border: "1px solid #e2e8f0" }}>
+              <div className="flex items-start gap-2">
+                <span className="w-7 h-7 text-xs font-bold flex items-center justify-center flex-shrink-0 mt-1" style={{ background: "#003082", color: "#fff" }}>{i + 1}</span>
+                <input type="text" value={p} onChange={e => setP(i, e.target.value)} placeholder={`Premis ${i + 1}`} className={kotak} />
+                {premis.length > MIN_P && <button type="button" onClick={() => hapusP(i)} className="text-red-400 hover:text-red-600 text-xl mt-0.5 flex-shrink-0">×</button>}
+              </div>
+              <div className="flex items-center gap-2 pl-9">
+                <span className="text-xs text-slate-500 flex-shrink-0">Pasangan benar:</span>
+                <select value={kunciIdx[i]} onChange={e => setK(i, Number(e.target.value))} className="flex-1 min-w-0 border-2 border-slate-200 px-2 py-1 text-sm rounded-none" style={{ borderColor: kunciIdx[i] < 0 ? "#fca5a5" : "#86efac" }}>
+                  <option value={-1}>— pilih —</option>
+                  {pilihan.map((pl, j) => <option key={j} value={j}>{huruf(j)}. {potong(pl)}</option>)}
+                </select>
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-bold uppercase tracking-wide" style={{ color: "#003082" }}>Pilihan jawaban ({pilihan.length}/{MAX_PIL})</p>
+            {pilihan.length < MAX_PIL && <button type="button" onClick={tambahPil} className="text-xs px-2 py-1 font-medium" style={{ background: "#eff6ff", color: "#003082", border: "1px solid #93c5fd" }}>+ Pilihan</button>}
+          </div>
+          {pilihan.map((pl, j) => {
+            const dipakai = kunciIdx.includes(j);
+            return (
+              <div key={j} className="flex items-start gap-2">
+                <span className="w-7 h-7 text-xs font-bold flex items-center justify-center flex-shrink-0 mt-1" style={{ background: dipakai ? "#16a34a" : "#94a3b8", color: "#fff" }}>{huruf(j)}</span>
+                <input type="text" value={pl} onChange={e => setPil(j, e.target.value)} placeholder={`Pilihan ${huruf(j)}${dipakai ? "" : " (pengecoh)"}`} className={kotak} />
+                {pilihan.length > premis.length && <button type="button" onClick={() => hapusPil(j)} className="text-red-400 hover:text-red-600 text-xl mt-0.5 flex-shrink-0">×</button>}
+              </div>
+            );
+          })}
+          <p className="text-xs text-slate-400">Hijau = dipakai sebagai jawaban benar, abu-abu = pengecoh.</p>
+        </div>
+      </div>
+      {adaGanda && <p className="text-xs font-bold" style={{ color: "#CC0000" }}>⚠️ Ada pilihan yang dipasangkan ke lebih dari satu premis. Satu pilihan hanya untuk satu premis.</p>}
+    </div>
+  );
+}
+
+function StimulusEditor({ value, onChange, daftar = [], soalSendiri = false, onPilihGrup }) {
+  const v = value || stimKosong();
+  const asli = daftar.find(d => d.id === v.id);
+  const berubah = asli && (asli.judul !== v.judul || asli.isi !== v.isi);
+  const lainnya = asli ? asli.jumlah - (soalSendiri ? 1 : 0) : 0;
+  const label = (d) => `🔗 ${d.judul || teksPolos(d.isi).slice(0, 40) || "(stimulus)"} — dipakai ${d.jumlah} soal`;
+  const pilih = (id) => {
+    if (id === "") return onChange(stimKosong());
+    if (id === "__baru__") return onChange({ id: buatIdStimulus(), judul: "", isi: "", terapkanSemua: true });
+    const d = daftar.find(x => x.id === id);
+    if (!d) return;
+    onChange({ id: d.id, judul: d.judul, isi: d.isi, terapkanSemua: true });
+    if (onPilihGrup) onPilihGrup(d);
+  };
+  return (
+    <div className="space-y-2 p-3" style={{ background: "#f8fafc", border: "1px dashed #94a3b8" }}>
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <label className="text-xs font-bold uppercase tracking-wide" style={{ color: "#003082" }}>📖 Stimulus (opsional)</label>
+        <select value={v.id || ""} onChange={e => pilih(e.target.value)} className="border-2 border-slate-200 px-2 py-1 text-sm rounded-none max-w-full">
+          <option value="">— Tanpa stimulus —</option>
+          <option value="__baru__">✏️ Stimulus baru (tulis sendiri)</option>
+          {v.id && !asli && <option value={v.id}>✏️ Stimulus baru untuk soal ini</option>}
+          {daftar.map(d => <option key={d.id} value={d.id}>{label(d)}</option>)}
+        </select>
+      </div>
+      {!v.id && <p className="text-xs text-slate-400">Teks bacaan/kasus ditampilkan di dalam kotak. Kalimat soal tetap di luar kotak. Satu stimulus bisa dipakai beberapa soal: pilih dari daftar di atas.</p>}
+      {v.id && (
+        <div className="space-y-2">
+          <RichTextEditor key={v.id} value={v.isi} onChange={h => onChange({ ...v, isi: h })} placeholder="Tulis teks stimulus (cerita/kasus/data) di sini..." />
+          <p className="text-xs text-slate-400">🖼 Gambar yang Anda unggah di bagian <strong>Gambar</strong> akan tampil di dalam kotak stimulus, di atas teks.</p>
+          {berubah && lainnya > 0 && (
+            <label className="flex items-start gap-2 text-xs p-2 cursor-pointer" style={{ background: "#fffbeb", border: "1px solid #fcd34d", color: "#92400e" }}>
+              <input type="checkbox" checked={v.terapkanSemua !== false} onChange={e => onChange({ ...v, terapkanSemua: e.target.checked })} className="mt-0.5" />
+              <span>Terapkan perubahan teks ini ke <strong>{lainnya} soal lain</strong> yang memakai stimulus yang sama.</span>
+            </label>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
   mapelList = mapelList || DEFAULT_MAPEL;
   asesmenList = asesmenList || DEFAULT_ASESMEN;
@@ -2131,24 +2458,35 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
   const [opsi, setOpsi] = useState(["", "", "", ""]);
   const [jawabanBenar, setJawabanBenar] = useState([]);
   const [jawabanReferensi, setJawabanReferensi] = useState("");
+  const [jodoh, setJodoh] = useState(jodohKosong());
+  const [stim, setStim] = useState(stimKosong());
+  const [daftarStim, setDaftarStim] = useState([]);
   const [loading, setLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState({ total: 0, done: 0 });
   const importFileRef = useRef(null);
 
+  const opsiAwal = (j) => (j === "Benar/Salah Kompleks" ? ["", "", ""]
+    : (j === "Uraian/Esai" || j === "Menjodohkan" || j === "Isian Singkat") ? []
+    : ["", "", "", ""]);
+
   const handleGantiJenis = j => {
     setJenisSoal(j);
-    if (j === "Benar/Salah Kompleks") setOpsi(["", "", ""]);
-    else if (j === "Uraian/Esai") setOpsi([]);
-    else setOpsi(["", "", "", ""]);
+    setOpsi(opsiAwal(j));
     setJawabanBenar([]);
     setJawabanReferensi("");
-    // Default point per jenis soal
-    if (j === "Pilihan Ganda") setPoint(3);
-    else if (j === "Pilihan Ganda Kompleks") setPoint(6);
-    else if (j === "Benar/Salah Kompleks") setPoint(6);
-    else setPoint(0); // Uraian/Esai
+    setJodoh(jodohKosong());
+    setPoint(poinDefault(j)); // PG 3, PGK 6, B/S 6, Menjodohkan 6, Isian 6, Uraian 0
   };
+
+  // Daftar stimulus yang sudah ada pada mapel + asesmen terpilih (untuk stimulus bersama)
+  const muatDaftarStim = useCallback(async () => {
+    try {
+      const d = await FS.getSoalGuru({ mapel, asesmen }, ns);
+      setDaftarStim(d.status === "success" ? daftarStimulusDariSoal(d.soal) : []);
+    } catch { setDaftarStim([]); }
+  }, [mapel, asesmen, ns]);
+  useEffect(() => { muatDaftarStim(); }, [muatDaftarStim]);
 
   const handleOpsiChange = (i, v) => { const a = [...opsi]; a[i] = makeOpsiObj(v, getOpsiImg(a[i])); setOpsi(a); };
   const handleOpsiImgChange = (i, img) => { const a = [...opsi]; a[i] = makeOpsiObj(getOpsiText(a[i]), img); setOpsi(a); };
@@ -2175,44 +2513,56 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
 
   const handleSubmit = async () => {
     if (!soal.trim()) return addToast("Soal tidak boleh kosong!", "error");
-    
+
     if (jenisSoal !== "Uraian/Esai") {
       if (!point || isNaN(point) || point <= 0) return addToast("Point harus diisi dengan angka positif!", "error");
     }
-    
-    if (jenisSoal !== "Uraian/Esai") {
+
+    const fs = bentukFieldStimulus(stim);
+    if (!fs.ok) return addToast(fs.error, "error");
+
+    let opsiOut = "[]", pilihanOut = "[]", jawabanBenarOut = "[]", referensiOut = "";
+    if (jenisSoal === "Menjodohkan") {
+      const mj = bangunMenjodohkan(jodoh);
+      if (mj.error) return addToast(mj.error, "error");
+      opsiOut = mj.opsi; pilihanOut = mj.pilihan; jawabanBenarOut = mj.jawabanBenar;
+    } else if (jenisSoal === "Isian Singkat") {
+      referensiOut = jawabanReferensi;
+    } else if (jenisSoal === "Uraian/Esai") {
+      referensiOut = jawabanReferensi;
+    } else {
       if (opsi.filter(o => getOpsiText(o).trim()).length < 2) return addToast("Minimal 2 opsi!", "error");
       if (jawabanBenar.length === 0) return addToast("Pilih jawaban benar!", "error");
+      opsiOut = JSON.stringify(opsi.filter(o => getOpsiText(o).trim()));
+      jawabanBenarOut = JSON.stringify(jawabanBenar);
     }
-    
+
     const payload = {
       action: "tambahSoal",
       mapel, asesmen, soal, gambar, jenisSoal,
-      opsi: jenisSoal === "Uraian/Esai" ? "[]" : JSON.stringify(opsi.filter(o => getOpsiText(o).trim())),
-      jawabanBenar: jenisSoal === "Uraian/Esai" ? "[]" : JSON.stringify(jawabanBenar),
-      jawabanReferensi: jenisSoal === "Uraian/Esai" ? jawabanReferensi : "",
-      point: jenisSoal === "Uraian/Esai" ? 0 : Number(point)
+      opsi: opsiOut, pilihan: pilihanOut, jawabanBenar: jawabanBenarOut,
+      jawabanReferensi: referensiOut,
+      point: jenisSoal === "Uraian/Esai" ? 0 : Number(point),
+      stimulus: fs.stimulus, stimulusJudul: fs.stimulusJudul, stimulusId: fs.stimulusId,
     };
-    
+
     setLoading(true);
     try {
       const d = await FS.tambahSoal(payload, ns);
       if (d.status === "success") {
         FS.updateSoalCounter(1, ns);
+        try { await sinkronStimulus({ stim, daftar: daftarStim, mapel, asesmen, ns }); } catch {}
         addToast("Soal berhasil disimpan! ✅", "success");
         // Reset semua field soal — form bersih siap input berikutnya
         setSoal("");
         setGambar("");
         setJawabanBenar([]);
         setJawabanReferensi("");
-        if (jenisSoal === "Benar/Salah Kompleks") setOpsi(["", "", ""]);
-        else if (jenisSoal === "Uraian/Esai") setOpsi([]);
-        else setOpsi(["", "", "", ""]);
-        // Reset point ke default per jenis soal
-        if (jenisSoal === "Pilihan Ganda") setPoint(3);
-        else if (jenisSoal === "Pilihan Ganda Kompleks") setPoint(6);
-        else if (jenisSoal === "Benar/Salah Kompleks") setPoint(6);
-        else setPoint(0);
+        setJodoh(jodohKosong());
+        setStim(stimKosong());
+        setOpsi(opsiAwal(jenisSoal));
+        setPoint(poinDefault(jenisSoal));
+        muatDaftarStim();
       } else addToast(d.message || "Gagal menyimpan", "error");
     } catch { addToast("Mode Demo: Belum terhubung ke Apps Script", "warning"); }
     finally { setLoading(false); }
@@ -2228,17 +2578,40 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
   const handleDownloadTemplateSoal = async () => {
     try {
       await ensureXLSX();
-      const header = ["Mata Pelajaran","Jenis Asesmen","Tipe Soal","Pertanyaan","Poin","Opsi A / Pernyataan 1","Opsi B / Pernyataan 2","Opsi C / Pernyataan 3","Opsi D","Kunci Jawaban"];
+      const header = ["Mata Pelajaran","Jenis Asesmen","Tipe Soal","Kode Stimulus","Isi Stimulus","Pertanyaan","Poin","Opsi A / Pernyataan 1","Opsi B / Pernyataan 2","Opsi C / Pernyataan 3","Opsi D / Pernyataan 4","Pilihan Menjodohkan (pisahkan dengan |)","Kunci Jawaban"];
+      const r = (tipe, kode, _judul, isi, tanya, poin, a, b, c, d, pil, kunci) => [mapel, asesmen, tipe, kode, isi, tanya, poin, a, b, c, d, pil, kunci];
       const contoh = [
-        [mapel, asesmen, "Pilihan Ganda", "Ibu kota Indonesia adalah ...", 3, "Jakarta", "Bandung", "Surabaya", "Medan", "A"],
-        [mapel, asesmen, "Pilihan Ganda Kompleks", "Berikut ini yang termasuk bilangan genap adalah ... (boleh lebih dari satu)", 6, "2", "3", "4", "5", "A, C"],
-        [mapel, asesmen, "Benar Salah", "Tentukan Benar/Salah setiap pernyataan berikut!", 6, "Matahari terbit dari timur", "Air mendidih pada suhu 0°C", "Bumi mengelilingi matahari", "", "Benar, Salah, Benar"],
-        [mapel, asesmen, "Uraian", "Jelaskan proses terjadinya hujan!", "", "", "", "", "", "Jawaban ideal/kata kunci (opsional)"],
+        r("Pilihan Ganda", "", "Kompleks yang Rukun", "Raka tinggal di kompleks perumahan yang warganya memeluk agama berbeda-beda. Menjelang hari raya, Raka melihat warga saling membantu menyiapkan perayaan tetangganya.\nTidak ada warga yang merasa terganggu.", "Sikap warga kompleks mencerminkan nilai Pancasila pada sila ....", 3, "Ketuhanan Yang Maha Esa", "Kemanusiaan yang adil dan beradab", "Persatuan Indonesia", "Keadilan sosial bagi seluruh rakyat Indonesia", "", "A"),
+        r("Pilihan Ganda Kompleks", "S1", "Rapat Kelas VI", "Murid kelas VI menggelar rapat untuk menentukan kegiatan perpisahan. Usulan pentas seni dan lomba diajukan, lalu setiap murid menyampaikan pendapat dengan tertib.", "Manakah pernyataan yang sesuai dengan sikap bermusyawarah pada rapat tersebut? (Pilih semua yang benar)", 6, "Setiap murid diberi kesempatan berpendapat", "Ketua kelas memutuskan sendiri", "Keputusan diambil dengan mufakat", "Murid yang kalah suara dimusuhi", "", "A, C"),
+        r("Benar Salah", "S1", "", "", "Tentukan Benar/Salah setiap pernyataan berikut!", 6, "Rapat dilakukan untuk mencari keputusan bersama", "Pendapat murid yang berbeda harus diabaikan", "Hasil rapat dihormati bersama", "", "", "Benar, Salah, Benar"),
+        r("Menjodohkan", "", "Tiga Kejadian di Sekolah", "Pak Guru Dani mencatat tiga kejadian di lingkungan sekolah sebagai bahan diskusi tentang aturan yang berlaku di masyarakat.", "Pasangkan setiap kejadian dengan jenis norma yang paling tepat!", 6, "Pengendara motor tidak memakai helm lalu ditilang polisi", "Anak makan sambil berbicara dengan mulut penuh lalu ditegur", "Pemuda tidak beribadah lalu merasa berdosa", "", "Norma agama|Norma hukum|Norma kesopanan|Norma kesusilaan", "1-B, 2-C, 3-A"),
+        r("Isian Singkat", "", "", "", "Lambang bintang pada perisai Garuda Pancasila mewakili sila yang berbunyi ....", 6, "", "", "", "", "", "Ketuhanan Yang Maha Esa|Sila pertama"),
+        r("Uraian", "", "", "", "Jelaskan satu contoh sikap bermusyawarah di lingkungan sekolah!", "", "", "", "", "", "", "Jawaban ideal/kata kunci (opsional)"),
+      ];
+      const petunjuk = [
+        ["PETUNJUK PENGISIAN TEMPLATE SOAL"],
+        [""],
+        ["Tipe Soal", "Pilihan Ganda | Pilihan Ganda Kompleks | Benar Salah | Menjodohkan | Isian Singkat | Uraian"],
+        ["Poin", "Boleh dikosongkan. Default: PG 3, PG Kompleks 6, Benar/Salah 6, Menjodohkan 6, Isian Singkat 6. Uraian tidak memakai poin."],
+        ["Pilihan Ganda", "Opsi A–D, kunci 1 huruf. Contoh: B"],
+        ["Pilihan Ganda Kompleks", "Opsi A–D, kunci beberapa huruf dipisah koma. Contoh: A, C"],
+        ["Benar Salah", "Pernyataan 1–4 di kolom Opsi A–D, kunci per pernyataan dipisah koma. Contoh: Benar, Salah, Benar"],
+        ["Menjodohkan", "3–4 premis di kolom Opsi A–D (Pernyataan 1–4). Pilihan jawaban (3–6, boleh lebih banyak dari premis sebagai pengecoh) ditulis dalam SATU sel di kolom Pilihan Menjodohkan, dipisah tanda |. Pilihan diberi huruf A, B, C, ... sesuai urutan. Kunci: nomor premis-huruf pilihan. Contoh: 1-B, 2-C, 3-A. Satu pilihan hanya untuk satu premis."],
+        ["Isian Singkat", "Kolom Kunci Jawaban boleh diisi sebagai acuan guru saat koreksi. Beberapa jawaban yang dianggap benar dipisah tanda |. Koreksi tetap manual oleh guru (Benar/Salah)."],
+        ["Uraian", "Kunci Jawaban opsional (acuan guru)."],
+        ["Stimulus", "Isi Stimulus (judul, bila ada, tulis saja di awal teks) tampil di dalam kotak, sedangkan Pertanyaan tampil di luar kotak. Stimulus berlaku untuk jenis soal apa pun."],
+        ["Stimulus 1 soal", "Kosongkan Kode Stimulus, isi Isi Stimulus di baris soal itu."],
+        ["Stimulus bersama", "Beri Kode Stimulus yang sama (mis. S1) pada beberapa baris soal. Isi Isi Stimulus cukup di baris pertama kode itu; baris berikutnya dikosongkan. Soal berstimulus sama otomatis tampil berurutan saat ujian."],
+        ["Gambar", "Gambar tidak bisa diimpor lewat Excel. Unggah gambar setelah impor di menu Lihat Soal → Edit. Gambar tampil di dalam kotak stimulus (di atas teks) bila soal punya stimulus."],
+        ["Isi stimulus", "Baris baru di dalam sel (Alt+Enter) menjadi paragraf baru."],
       ];
       const wb = window.XLSX.utils.book_new();
       const ws = window.XLSX.utils.aoa_to_sheet([header, ...contoh]);
-      ws["!cols"] = [{ wch: 18 },{ wch: 16 },{ wch: 20 },{ wch: 40 },{ wch: 6 },{ wch: 28 },{ wch: 28 },{ wch: 28 },{ wch: 20 },{ wch: 20 }];
+      ws["!cols"] = [{ wch: 18 },{ wch: 16 },{ wch: 22 },{ wch: 12 },{ wch: 50 },{ wch: 50 },{ wch: 6 },{ wch: 30 },{ wch: 30 },{ wch: 30 },{ wch: 24 },{ wch: 46 },{ wch: 26 }];
       window.XLSX.utils.book_append_sheet(wb, ws, "Template");
+      const wsP = window.XLSX.utils.aoa_to_sheet(petunjuk);
+      wsP["!cols"] = [{ wch: 24 }, { wch: 120 }];
+      window.XLSX.utils.book_append_sheet(wb, wsP, "Petunjuk");
       window.XLSX.writeFile(wb, "template_import_soal.xlsx");
       addToast("✅ Template XLSX berhasil diunduh!", "success");
     } catch (err) { addToast("Gagal membuat template: " + err.message, "error"); }
@@ -2257,13 +2630,17 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
   };
   const normalizeTipeSoal = (raw) => {
     const t = String(raw || "").trim().toLowerCase();
+    if (t.includes("jodoh")) return "Menjodohkan";
+    if (t.includes("isian")) return "Isian Singkat";
     if (t.includes("kompleks") && t.includes("ganda")) return "Pilihan Ganda Kompleks";
     if (t.includes("ganda")) return "Pilihan Ganda";
     if (t.includes("benar") && t.includes("salah")) return "Benar/Salah Kompleks";
     if (t.includes("uraian") || t.includes("esai")) return "Uraian/Esai";
     return "";
   };
-  const defaultPointFor = (jenis) => jenis === "Pilihan Ganda" ? 3 : jenis === "Pilihan Ganda Kompleks" ? 6 : jenis === "Benar/Salah Kompleks" ? 6 : 0;
+  const defaultPointFor = (jenis) => poinDefault(jenis);
+  const escHtml = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const teksKeHtml = (t) => String(t || "").split(/\r?\n+/).map(x => x.trim()).filter(Boolean).map(x => `<p>${escHtml(x)}</p>`).join("");
 
   const handleFileImportSoal = async (e) => {
     const file = e.target.files?.[0];
@@ -2285,27 +2662,33 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
         mapel: header.findIndex(h => h.includes("mata pelajaran") || h === "mapel"),
         asesmen: header.findIndex(h => h.includes("asesmen")),
         tipe: header.findIndex(h => h.includes("tipe soal") || h.includes("jenis soal")),
+        kodeStim: header.findIndex(h => h.includes("kode stimulus")),
+        judulStim: header.findIndex(h => h.includes("judul stimulus")),
+        isiStim: header.findIndex(h => h.includes("isi stimulus")),
         pertanyaan: header.findIndex(h => h.includes("pertanyaan")),
         poin: header.findIndex(h => h.includes("poin") || h.includes("point")),
         a: header.findIndex(h => h.includes("opsi a")),
         b: header.findIndex(h => h.includes("opsi b")),
         c: header.findIndex(h => h.includes("opsi c")),
         d: header.findIndex(h => h.includes("opsi d")),
+        pilihan: header.findIndex(h => h.includes("pilihan menjodohkan")),
         kunci: header.findIndex(h => h.includes("kunci")),
       };
       if (col.tipe < 0 || col.pertanyaan < 0) { addToast("Kolom 'Tipe Soal' atau 'Pertanyaan' tidak ditemukan. Gunakan template resmi.", "error"); setImporting(false); return; }
 
       const soalList = [];
-      const errorBaris = [];
+      const errorDetail = []; // { baris, alasan }
+      const stimMap = {};     // kode stimulus → { id, judul, isi }
       for (let i = 1; i < rows.length; i++) {
         const row = rows[i];
         if (!row || row.every(v => v === undefined || v === null || String(v).trim() === "")) continue;
         const get = (idx) => idx >= 0 && row[idx] !== undefined && row[idx] !== null ? String(row[idx]).trim() : "";
+        const gagalBaris = (alasan) => errorDetail.push({ baris: i + 1, alasan });
 
         const pertanyaan = get(col.pertanyaan);
         if (!pertanyaan) continue;
         const jenisSoalRow = normalizeTipeSoal(get(col.tipe));
-        if (!jenisSoalRow) { errorBaris.push(i + 1); continue; }
+        if (!jenisSoalRow) { gagalBaris("Tipe Soal tidak dikenali"); continue; }
 
         const mapelRow = get(col.mapel) || mapel;
         const asesmenRow = get(col.asesmen) || asesmen;
@@ -2314,43 +2697,89 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
         const poinRow = poinRaw > 0 ? poinRaw : defaultPointFor(jenisSoalRow);
         const kunciRaw = get(col.kunci);
 
+        // --- Stimulus (1 soal 1 stimulus, atau bersama lewat Kode Stimulus) ---
+        const kode = get(col.kodeStim).toLowerCase();
+        const judulS = col.judulStim >= 0 ? get(col.judulStim) : ""; // template lama
+        const isiAsli = get(col.isiStim);
+        const isiS = judulS && isiAsli ? judulS + "\n" + isiAsli : isiAsli;
+        let stimulusId = "", stimulus = "", stimulusJudul = "";
+        if (kode || isiS) {
+          let st = kode ? stimMap[kode] : null;
+          if (!st) {
+            st = { id: buatIdStimulus(), judul: "", isi: teksKeHtml(isiS) };
+            if (kode) stimMap[kode] = st;
+          } else if (!st.isi && isiS) { st.isi = teksKeHtml(isiS); }
+          if (!st.isi) { gagalBaris(`Kode Stimulus “${get(col.kodeStim)}” belum punya Isi Stimulus`); continue; }
+          stimulusId = st.id; stimulus = st.isi; stimulusJudul = st.judul;
+        }
+
         let opsiRow = [];
+        let pilihanRow = [];
         let jawabanBenarRow = [];
         let jawabanReferensiRow = "";
 
         if (jenisSoalRow === "Uraian/Esai") {
           opsiRow = [];
           jawabanReferensiRow = kunciRaw;
+        } else if (jenisSoalRow === "Isian Singkat") {
+          opsiRow = [];
+          jawabanReferensiRow = kunciRaw;
+        } else if (jenisSoalRow === "Menjodohkan") {
+          const premis = rawOpsi.filter(o => o);
+          pilihanRow = get(col.pilihan).split("|").map(x => x.trim()).filter(Boolean);
+          if (premis.length < 3 || premis.length > 4) { gagalBaris("Menjodohkan harus punya 3–4 premis (kolom Opsi A–D)"); continue; }
+          if (pilihanRow.length < premis.length || pilihanRow.length > 6) { gagalBaris("Pilihan Menjodohkan harus 3–6 butir dan tidak kurang dari jumlah premis (pisahkan dengan |)"); continue; }
+          if (new Set(pilihanRow.map(x => x.toLowerCase())).size !== pilihanRow.length) { gagalBaris("Ada pilihan menjodohkan yang sama persis"); continue; }
+          const peta = {};
+          const re = /(\d+)\s*[-–—=:>.)]*\s*([A-Fa-f])(?![A-Za-z])/g;
+          let m;
+          while ((m = re.exec(kunciRaw)) !== null) peta[Number(m[1])] = m[2].toUpperCase().charCodeAt(0) - 65;
+          const idxs = premis.map((_, k) => peta[k + 1]);
+          if (idxs.some(v => v === undefined || v < 0 || v >= pilihanRow.length)) { gagalBaris("Kunci menjodohkan belum lengkap/valid. Contoh: 1-B, 2-C, 3-A"); continue; }
+          if (new Set(idxs).size !== idxs.length) { gagalBaris("Kunci menjodohkan: satu pilihan dipakai lebih dari satu premis"); continue; }
+          opsiRow = premis;
+          jawabanBenarRow = idxs.map(k => pilihanRow[k]);
         } else if (jenisSoalRow === "Pilihan Ganda") {
           opsiRow = rawOpsi.filter(o => o);
           const idx = letterToIdx(kunciRaw);
           const benar = idx >= 0 ? rawOpsi[idx] : "";
-          if (opsiRow.length < 2 || !benar) { errorBaris.push(i + 1); continue; }
+          if (opsiRow.length < 2 || !benar) { gagalBaris("Opsi kurang dari 2 atau kunci tidak valid"); continue; }
           jawabanBenarRow = [benar];
         } else if (jenisSoalRow === "Pilihan Ganda Kompleks") {
           opsiRow = rawOpsi.filter(o => o);
           const letters = kunciRaw.split(/[,/\s]+/).map(s => s.trim()).filter(Boolean);
           jawabanBenarRow = letters.map(l => { const idx = letterToIdx(l); return idx >= 0 ? rawOpsi[idx] : ""; }).filter(Boolean);
-          if (opsiRow.length < 2 || jawabanBenarRow.length === 0) { errorBaris.push(i + 1); continue; }
+          if (opsiRow.length < 2 || jawabanBenarRow.length === 0) { gagalBaris("Opsi kurang dari 2 atau kunci tidak valid"); continue; }
         } else if (jenisSoalRow === "Benar/Salah Kompleks") {
           const aktif = rawOpsi.filter(o => o);
           opsiRow = aktif;
           const parts = kunciRaw.split(",").map(normalizeBS);
           jawabanBenarRow = aktif.map((_, idx) => parts[idx] || "");
-          if (opsiRow.length < 2 || jawabanBenarRow.some(v => !v)) { errorBaris.push(i + 1); continue; }
+          if (opsiRow.length < 2 || jawabanBenarRow.some(v => !v)) { gagalBaris("Pernyataan kurang dari 2 atau kunci Benar/Salah belum lengkap"); continue; }
         }
 
         soalList.push({
           mapel: mapelRow, asesmen: asesmenRow, soal: pertanyaan, gambar: "",
           jenisSoal: jenisSoalRow,
           opsi: JSON.stringify(opsiRow),
+          pilihan: JSON.stringify(pilihanRow),
           jawabanBenar: JSON.stringify(jawabanBenarRow),
           jawabanReferensi: jawabanReferensiRow,
           point: Number(poinRow),
+          stimulus, stimulusJudul, stimulusId,
         });
       }
 
-      if (soalList.length === 0) { addToast("Tidak ada baris valid untuk diimpor. Periksa format Tipe Soal & Kunci Jawaban.", "error"); setImporting(false); return; }
+      if (soalList.length === 0) {
+        const alasan = errorDetail.slice(0, 3).map(x => `baris ${x.baris}: ${x.alasan}`).join("; ");
+        addToast("Tidak ada baris valid untuk diimpor." + (alasan ? " " + alasan : " Periksa format Tipe Soal & Kunci Jawaban."), "error");
+        setImporting(false); return;
+      }
+      if (errorDetail.length > 0) {
+        const daftar = errorDetail.slice(0, 8).map(x => `• Baris ${x.baris}: ${x.alasan}`).join("\n") + (errorDetail.length > 8 ? `\n… dan ${errorDetail.length - 8} baris lain` : "");
+        const lanjut = window.confirm(`${soalList.length} soal valid siap diimpor, ${errorDetail.length} baris akan dilewati:\n\n${daftar}\n\nLanjutkan impor soal yang valid?`);
+        if (!lanjut) { addToast("Impor dibatalkan.", "info"); setImporting(false); return; }
+      }
 
       setImportProgress({ total: soalList.length, done: 0 });
       let sukses = 0, gagal = 0;
@@ -2361,8 +2790,9 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
         } catch { gagal++; }
         setImportProgress(p => ({ ...p, done: p.done + 1 }));
       }
-      const infoBaris = errorBaris.length > 0 ? ` (${errorBaris.length} baris dilewati karena format tidak valid: baris ${errorBaris.slice(0,10).join(", ")}${errorBaris.length>10?", ...":""})` : "";
+      const infoBaris = errorDetail.length > 0 ? ` (${errorDetail.length} baris dilewati: baris ${errorDetail.slice(0,10).map(x => x.baris).join(", ")}${errorDetail.length>10?", ...":""})` : "";
       addToast(`✅ Import selesai: ${sukses} soal berhasil, ${gagal} gagal.${infoBaris}`, sukses > 0 ? "success" : "error");
+      muatDaftarStim();
     } catch (err) {
       addToast("Gagal membaca file: " + err.message, "error");
     } finally { setImporting(false); }
@@ -2393,8 +2823,9 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
         <div className="p-3 text-xs space-y-1" style={{ background: "#f0fdf4", border: "1px solid #86efac", borderLeft: "4px solid #16a34a", borderRadius: "0", color: "#15803d" }}>
           <p className="font-bold mb-1">📋 Cara Import Massal:</p>
           <p>1. Klik <strong>Download Template</strong> → buka di Excel/Google Sheets</p>
-          <p>2. Isi kolom: Mata Pelajaran, Jenis Asesmen, Tipe Soal (Pilihan Ganda / Pilihan Ganda Kompleks / Benar Salah / Uraian), Pertanyaan, Poin, Opsi A-D, dan Kunci Jawaban</p>
-          <p>3. Kunci Jawaban: PG isi 1 huruf (contoh <strong>A</strong>), PG Kompleks isi beberapa huruf dipisah koma (contoh <strong>A, C</strong>), Benar/Salah isi <strong>Benar/Salah</strong> per pernyataan dipisah koma (contoh <strong>Benar, Salah, Benar</strong>), Uraian boleh dikosongkan atau diisi kunci referensi</p>
+          <p>2. Isi kolom: Mata Pelajaran, Jenis Asesmen, Tipe Soal (Pilihan Ganda / Pilihan Ganda Kompleks / Benar Salah / <strong>Menjodohkan</strong> / <strong>Isian Singkat</strong> / Uraian), Pertanyaan, Poin, Opsi A-D, dan Kunci Jawaban</p>
+          <p>3. Kunci Jawaban: PG isi 1 huruf (contoh <strong>A</strong>), PG Kompleks beberapa huruf dipisah koma (contoh <strong>A, C</strong>), Benar/Salah per pernyataan dipisah koma (contoh <strong>Benar, Salah, Benar</strong>), <strong>Menjodohkan</strong> nomor premis-huruf pilihan (contoh <strong>1-B, 2-C, 3-A</strong>; pilihan ditulis dalam satu sel dipisah <strong>|</strong>), <strong>Isian Singkat</strong> dan Uraian boleh dikosongkan atau diisi kunci acuan guru</p>
+          <p>3b. <strong>Stimulus</strong>: isi kolom Isi Stimulus. Untuk satu stimulus dipakai beberapa soal, beri <strong>Kode Stimulus</strong> yang sama (mis. S1) dan isi teksnya cukup di baris pertama. Detail lengkap ada di sheet <strong>Petunjuk</strong> pada file template.</p>
           <p>4. Simpan sebagai <strong>.xlsx</strong> atau <strong>.csv</strong>, lalu klik <strong>Import XLSX/CSV</strong> → pilih file</p>
         </div>
       </div>
@@ -2419,13 +2850,13 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
               {JENIS_SOAL_LENGKAP.map(j => <option key={j}>{j}</option>)}
             </select>
           </Field>
-          <Field label="Point/Nilai" hint={jenisSoal === "Pilihan Ganda" ? "Default: 3" : jenisSoal === "Pilihan Ganda Kompleks" ? "Default: 6" : jenisSoal === "Benar/Salah Kompleks" ? "Default: 6" : "Ditentukan saat koreksi"}>
+          <Field label="Point/Nilai" hint={jenisSoal === "Uraian/Esai" ? "Ditentukan saat koreksi" : `Default: ${poinDefault(jenisSoal)}`}>
             <input 
               type="number" 
               value={point} 
               onChange={e => setPoint(Number(e.target.value))} 
               min={jenisSoal === "Uraian/Esai" ? 0 : 1}
-              placeholder={jenisSoal === "Pilihan Ganda" ? "3" : jenisSoal === "Pilihan Ganda Kompleks" ? "6" : jenisSoal === "Benar/Salah Kompleks" ? "6" : "0"}
+              placeholder={String(poinDefault(jenisSoal))}
               className={inp} 
               disabled={jenisSoal === "Uraian/Esai"}
             />
@@ -2435,7 +2866,14 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
           </Field>
         </div>
         
-        <Field label="Pertanyaan">
+        <StimulusEditor
+          value={stim}
+          onChange={setStim}
+          daftar={daftarStim}
+          onPilihGrup={(d) => { if (!gambar && d.gambar) setGambar(d.gambar); }}
+        />
+
+        <Field label="Pertanyaan (kalimat soal — tampil di luar kotak stimulus)">
           <RichTextEditor 
             value={soal} 
             onChange={setSoal} 
@@ -2446,8 +2884,24 @@ function TabInputSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
         {/* Insert Gambar */}
         <ImageInserter gambar={gambar} setGambar={setGambar} addToast={addToast} />
         
-        {/* Opsi Jawaban - hanya untuk soal non-esai */}
-        {jenisSoal !== "Uraian/Esai" && (
+        {/* Menjodohkan */}
+        {jenisSoal === "Menjodohkan" && <MenjodohkanEditor value={jodoh} onChange={setJodoh} />}
+
+        {/* Isian Singkat */}
+        {jenisSoal === "Isian Singkat" && (
+          <Field label="Kunci Jawaban Acuan (opsional)" hint="Hanya dilihat guru saat koreksi. Beberapa jawaban yang dianggap benar dipisah tanda | (mis. Persatuan Indonesia|Sila ketiga). Siswa menjawab dengan mengetik; koreksi Benar/Salah dilakukan manual oleh guru.">
+            <textarea
+              value={jawabanReferensi}
+              onChange={e => setJawabanReferensi(e.target.value)}
+              rows={2}
+              placeholder="Contoh: Persatuan Indonesia|Sila ketiga"
+              className={inp + " resize-none"}
+            />
+          </Field>
+        )}
+
+        {/* Opsi Jawaban - hanya untuk PG, PGK, dan Benar/Salah */}
+        {["Pilihan Ganda","Pilihan Ganda Kompleks","Benar/Salah Kompleks"].includes(jenisSoal) && (
           <div>
             <div className="flex items-center justify-between mb-2">
               <div>
@@ -2556,8 +3010,11 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
     "Pilihan Ganda":         { bg: "#eff6ff", color: "#003082", border: "#93c5fd" },
     "Pilihan Ganda Kompleks":{ bg: "#f5f3ff", color: "#7c3aed", border: "#c4b5fd" },
     "Benar/Salah Kompleks":  { bg: "#fff7ed", color: "#b45309", border: "#fcd34d" },
+    "Menjodohkan":           { bg: "#ecfeff", color: "#0e7490", border: "#67e8f9" },
+    "Isian Singkat":         { bg: "#fdf2f8", color: "#be185d", border: "#f9a8d4" },
     "Uraian/Esai":           { bg: "#f0fdf4", color: "#15803d", border: "#86efac" },
   };
+  const daftarStimView = daftarStimulusDariSoal(soalList);
 
   const parseArr = (raw) => { try { return JSON.parse(raw || "[]"); } catch { return []; } };
 
@@ -2620,6 +3077,9 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
       opsi: parseArr(s.opsi),
       jawabanBenar: parseArr(s.jawabanBenar),
       jawabanReferensi: s.jawabanReferensi || "",
+      jodoh: s.jenisSoal === "Menjodohkan" ? parseMenjodohkan(s) : jodohKosong(),
+      stim: (s.stimulusId && (s.stimulus || "").trim()) ? { id: s.stimulusId, judul: s.stimulusJudul || "", isi: s.stimulus, terapkanSemua: true } : stimKosong(),
+      stimAsli: (s.stimulusId && (s.stimulus || "").trim()) ? s.stimulusId : "",
     });
     setExpandId(null);
   };
@@ -2652,18 +3112,31 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
   const handleGantiJenis = (j) => {
     setED({
       jenisSoal: j,
-      opsi: j === "Benar/Salah Kompleks" ? ["", "", ""] : j === "Uraian/Esai" ? [] : ["", "", "", ""],
+      opsi: j === "Benar/Salah Kompleks" ? ["", "", ""] : (j === "Uraian/Esai" || j === "Menjodohkan" || j === "Isian Singkat") ? [] : ["", "", "", ""],
       jawabanBenar: [],
-      point: j === "Uraian/Esai" ? 0 : 10,
+      jodoh: jodohKosong(),
+      point: j === "Uraian/Esai" ? 0 : (j === "Menjodohkan" || j === "Isian Singkat") ? poinDefault(j) : 10,
     });
   };
 
   // ---- Simpan edit ----
   const handleSaveEdit = async () => {
     if (!editData.soal.trim()) return addToast("Soal tidak boleh kosong!", "error");
-    if (editData.jenisSoal !== "Uraian/Esai") {
+    const fs = bentukFieldStimulus(editData.stim);
+    if (!fs.ok) return addToast(fs.error, "error");
+    const jn = editData.jenisSoal;
+    let opsiOut = "[]", pilihanOut = "[]", benarOut = "[]", refOut = "";
+    if (jn === "Menjodohkan") {
+      const mj = bangunMenjodohkan(editData.jodoh);
+      if (mj.error) return addToast(mj.error, "error");
+      opsiOut = mj.opsi; pilihanOut = mj.pilihan; benarOut = mj.jawabanBenar;
+    } else if (jn === "Isian Singkat" || jn === "Uraian/Esai") {
+      refOut = editData.jawabanReferensi;
+    } else {
       if (editData.opsi.filter(o => getOpsiText(o).trim()).length < 2) return addToast("Minimal 2 opsi!", "error");
       if (editData.jawabanBenar.length === 0) return addToast("Pilih jawaban benar!", "error");
+      opsiOut = JSON.stringify(editData.opsi.filter(o => getOpsiText(o).trim()));
+      benarOut = JSON.stringify(editData.jawabanBenar);
     }
     setSaving(true);
     try {
@@ -2673,26 +3146,36 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
         asesmen: filterAsesmen,
         soal: editData.soal,
         gambar: editData.gambar,
-        jenisSoal: editData.jenisSoal,
-        opsi: editData.jenisSoal === "Uraian/Esai" ? "[]" : JSON.stringify(editData.opsi.filter(o => getOpsiText(o).trim())),
-        jawabanBenar: editData.jenisSoal === "Uraian/Esai" ? "[]" : JSON.stringify(editData.jawabanBenar),
-        jawabanReferensi: editData.jenisSoal === "Uraian/Esai" ? editData.jawabanReferensi : "",
-        point: editData.jenisSoal === "Uraian/Esai" ? 0 : Number(editData.point),
+        jenisSoal: jn,
+        opsi: opsiOut,
+        pilihan: pilihanOut,
+        jawabanBenar: benarOut,
+        jawabanReferensi: refOut,
+        point: jn === "Uraian/Esai" ? 0 : Number(editData.point),
+        stimulus: fs.stimulus, stimulusJudul: fs.stimulusJudul, stimulusId: fs.stimulusId,
       };
       const d = await FS.editSoal(payload, ns);
       if (d.status === "success") {
-        addToast("✅ Soal berhasil diperbarui!", "success");
+        let sinkron = 0;
+        try { sinkron = await sinkronStimulus({ stim: editData.stim, daftar: daftarStimView, mapel: filterMapel, asesmen: filterAsesmen, ns }); } catch {}
+        addToast(sinkron > 0 ? `✅ Soal diperbarui. Stimulus bersama ikut diperbarui di ${sinkron} soal.` : "✅ Soal berhasil diperbarui!", "success");
         // Update soal di list lokal
-        setSoalList(prev => prev.map(s => s.id === editId ? {
-          ...s,
-          soal: editData.soal,
-          gambar: editData.gambar,
-          jenisSoal: editData.jenisSoal,
-          point: editData.point,
-          opsi: payload.opsi,
-          jawabanBenar: payload.jawabanBenar,
-          jawabanReferensi: payload.jawabanReferensi,
-        } : s));
+        setSoalList(prev => prev.map(s => {
+          if (s.id === editId) return {
+            ...s,
+            soal: editData.soal,
+            gambar: editData.gambar,
+            jenisSoal: jn,
+            point: editData.point,
+            opsi: payload.opsi,
+            pilihan: payload.pilihan,
+            jawabanBenar: payload.jawabanBenar,
+            jawabanReferensi: payload.jawabanReferensi,
+            stimulus: payload.stimulus, stimulusJudul: payload.stimulusJudul, stimulusId: payload.stimulusId,
+          };
+          if (sinkron > 0 && fs.stimulusId && s.stimulusId === fs.stimulusId) return { ...s, stimulus: fs.stimulus, stimulusJudul: fs.stimulusJudul };
+          return s;
+        }));
         closeEdit();
       } else addToast(d.message || "Gagal menyimpan", "error");
     } catch { addToast("Gagal terhubung ke server", "error"); }
@@ -2717,6 +3200,34 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
           </div>
         );
       });
+    }
+    if (s.jenisSoal === "Menjodohkan") {
+      const pil = parseArr(s.pilihan).map(getOpsiText);
+      return (
+        <>
+          {opsiArr.map((o, oi) => {
+            const j = pil.indexOf(jawabanArr[oi]);
+            return (
+              <div key={oi} className="flex items-center gap-2 px-3 py-2" style={{ background: "#f0fdf4", border: "1px solid #86efac", borderRadius: "0" }}>
+                <span className="w-6 h-6 flex items-center justify-center text-xs font-black flex-shrink-0" style={{ background: "#003082", color: "#fff", borderRadius: "0" }}>{oi + 1}</span>
+                <span className="text-sm flex-1"><HtmlMathText html={getOpsiText(o)} /></span>
+                <span className="text-xs font-bold" style={{ color: "#16a34a" }}>→ {j >= 0 ? `${String.fromCharCode(97 + j)}. ` : ""}{jawabanArr[oi] || "—"}</span>
+              </div>
+            );
+          })}
+          <p className="text-xs font-bold uppercase tracking-wide pt-1" style={{ color: "#0e7490" }}>Daftar pilihan ({pil.length})</p>
+          {pil.map((pl, j) => {
+            const dipakai = jawabanArr.includes(pl);
+            return (
+              <div key={j} className="flex items-center gap-2 px-3 py-1.5" style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: "0" }}>
+                <span className="w-6 h-6 flex items-center justify-center text-xs font-black flex-shrink-0" style={{ background: dipakai ? "#16a34a" : "#94a3b8", color: "#fff", borderRadius: "0" }}>{String.fromCharCode(97 + j)}</span>
+                <span className="text-sm flex-1"><HtmlMathText html={pl} /></span>
+                {!dipakai && <span className="text-xs text-slate-400">pengecoh</span>}
+              </div>
+            );
+          })}
+        </>
+      );
     }
     if (s.jenisSoal === "Benar/Salah Kompleks") {
       return opsiArr.map((o, oi) => {
@@ -2743,7 +3254,7 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
   const renderOpsiEdit = () => {
     if (!editData) return null;
     const { jenisSoal, opsi, jawabanBenar } = editData;
-    if (jenisSoal === "Uraian/Esai") return null;
+    if (jenisSoal === "Uraian/Esai" || jenisSoal === "Menjodohkan" || jenisSoal === "Isian Singkat") return null;
     return (
       <div>
         <div className="flex items-center justify-between mb-2">
@@ -2827,7 +3338,7 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-3 flex-wrap">
             <span className="text-sm font-bold" style={{ color: "#003082" }}>{soalList.length} soal ditemukan</span>
-            {["Pilihan Ganda","Pilihan Ganda Kompleks","Benar/Salah Kompleks","Uraian/Esai"].map(j => {
+            {JENIS_SOAL_LENGKAP.map(j => {
               const c = soalList.filter(s => s.jenisSoal === j).length;
               if (!c) return null;
               const bj = badgeJenis[j] || {};
@@ -2869,6 +3380,9 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
                     {s.gambar && (
                       <span className="text-xs px-2 py-0.5 font-medium flex-shrink-0" style={{ background: "#fff7ed", color: "#b45309", border: "1px solid #fcd34d", borderRadius: "0" }}>🖼 Gambar</span>
                     )}
+                    {s.stimulus && s.stimulus.trim() && (
+                      <span className="text-xs px-2 py-0.5 font-medium flex-shrink-0" style={{ background: "#eff6ff", color: "#003082", border: "1px solid #93c5fd", borderRadius: "0" }}>📖 Stimulus</span>
+                    )}
                   </div>
                   <div className="flex gap-1.5 flex-shrink-0">
                     <button
@@ -2890,7 +3404,12 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
                 </div>
 
                 {/* ── Preview singkat soal (selalu tampil, render HTML+KaTeX) ── */}
-                <div className="px-4 py-3 text-sm text-slate-800 leading-relaxed">
+                <div className="px-4 py-3 text-sm text-slate-800 leading-relaxed space-y-2">
+                  {s.stimulus && s.stimulus.trim() && (
+                    <div className="p-3" style={{ background: "#f8fafc", border: "2px solid #003082", borderRadius: "0" }}>
+                      <HtmlMathText html={s.stimulus} />
+                    </div>
+                  )}
                   <HtmlMathText html={s.soal} />
                 </div>
 
@@ -2909,7 +3428,7 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
                     {/* Pilihan jawaban */}
                     {opsiArr.length > 0 && (
                       <div>
-                        <p className="text-xs font-bold uppercase tracking-wide mb-2" style={{ color: "#003082" }}>Pilihan Jawaban</p>
+                        <p className="text-xs font-bold uppercase tracking-wide mb-2" style={{ color: "#003082" }}>{s.jenisSoal === "Menjodohkan" ? "Premis & Pasangan Benar" : "Pilihan Jawaban"}</p>
                         <div className="space-y-1.5">
                           {renderOpsiView(s, opsiArr, jawabanArr)}
                         </div>
@@ -2917,7 +3436,7 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
                     )}
 
                     {/* Referensi esai */}
-                    {s.jenisSoal === "Uraian/Esai" && s.jawabanReferensi && (
+                    {(s.jenisSoal === "Uraian/Esai" || s.jenisSoal === "Isian Singkat") && s.jawabanReferensi && (
                       <div>
                         <p className="text-xs font-bold uppercase tracking-wide mb-1" style={{ color: "#003082" }}>📝 Kunci Referensi Guru</p>
                         <div className="text-sm text-slate-700 p-3" style={{ background: "#fff7ed", border: "1px solid #fcd34d", borderRadius: "0" }}>
@@ -2973,9 +3492,17 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
                 </div>
               </div>
 
+              {/* Stimulus */}
+              <StimulusEditor
+                value={editData.stim}
+                onChange={v => setED({ stim: v })}
+                daftar={daftarStimView}
+                soalSendiri={!!editData.stim?.id && editData.stim.id === editData.stimAsli}
+              />
+
               {/* Pertanyaan — RichTextEditor */}
               <div>
-                <label className="text-xs font-bold uppercase tracking-wide block mb-1" style={{ color: "#003082" }}>Pertanyaan</label>
+                <label className="text-xs font-bold uppercase tracking-wide block mb-1" style={{ color: "#003082" }}>Pertanyaan (di luar kotak stimulus)</label>
                 <RichTextEditor
                   value={editData.soal}
                   onChange={v => setED({ soal: v })}
@@ -2999,8 +3526,11 @@ function TabViewSoal({ scriptUrl, addToast, mapelList, asesmenList, ns="" }) {
               {/* Opsi jawaban */}
               {renderOpsiEdit()}
 
-              {/* Referensi esai */}
-              {editData.jenisSoal === "Uraian/Esai" && (
+              {/* Menjodohkan */}
+              {editData.jenisSoal === "Menjodohkan" && <MenjodohkanEditor value={editData.jodoh} onChange={v => setED({ jodoh: v })} />}
+
+              {/* Referensi esai / kunci isian */}
+              {(editData.jenisSoal === "Uraian/Esai" || editData.jenisSoal === "Isian Singkat") && (
                 <div>
                   <label className="text-xs font-bold uppercase tracking-wide block mb-1" style={{ color: "#003082" }}>Kunci Referensi (opsional)</label>
                   <textarea
@@ -3079,6 +3609,7 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
   const [exporting, setExporting] = useState(false);
   const [modalKoreksi, setModalKoreksi] = useState(null);
   const [skorPerSoal, setSkorPerSoal] = useState({});
+  const [skorIsian, setSkorIsian] = useState({}); // indeks isian → 1 (Benar) / 0 (Salah)
   const [savingKoreksi, setSavingKoreksi] = useState(false);
   const [bobotObj, setBobotObj] = useState(80);
   const [bobotEsai, setBobotEsai] = useState(20);
@@ -3189,21 +3720,22 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
       const mapelGroups = {};
       filtered.forEach(h => { const key = h.mapel || "Lainnya"; if (!mapelGroups[key]) mapelGroups[key] = []; mapelGroups[key].push(h); });
       Object.entries(mapelGroups).forEach(([mapelNama, rows]) => {
-        const wsData = [["No","Waktu","NISN","Nama","Kelas","Asesmen","Skor Objektif","Skor Esai","Nilai Akhir","Keterangan"],
-          ...rows.map((h, i) => { const nilaiAkhir = hitungNilaiAkhir(h); const ket = getKriteria(nilaiAkhir); return [i+1, h.waktu||"", h.nisn||"", h.nama||"", h.noAbsen||"", h.asesmen||"", Number(h.skorObjektif||0), h.skorEsai !== undefined && h.skorEsai !== "" ? Number(h.skorEsai) : "-", nilaiAkhir, ket]; }),
-          [], ["","","","","","Rata-rata","","", Math.round(rows.reduce((s, h) => s + hitungNilaiAkhir(h), 0) / rows.length)],
-          ["","","","","","Nilai Tertinggi","","", Math.max(...rows.map(h => hitungNilaiAkhir(h)))],
-          ["","","","","","Nilai Terendah","","", Math.min(...rows.map(h => hitungNilaiAkhir(h)))],
-          ["","","","","","Jumlah Mahir/Cakap","","", rows.filter(h => hitungNilaiAkhir(h) >= 66).length],
+        const teksIsian = (h) => { const si = statusIsian(h); return !si.ada ? "-" : si.selesai ? `${si.benar}/${si.total} benar` : "Belum dikoreksi"; };
+        const wsData = [["No","Waktu","NISN","Nama","Kelas","Asesmen","Skor Objektif","Isian Singkat","Skor Esai","Nilai Akhir","Keterangan"],
+          ...rows.map((h, i) => { const nilaiAkhir = hitungNilaiAkhir(h); const ket = getKriteria(nilaiAkhir); return [i+1, h.waktu||"", h.nisn||"", h.nama||"", h.noAbsen||"", h.asesmen||"", Number(h.skorObjektif||0), teksIsian(h), h.skorEsai !== undefined && h.skorEsai !== "" ? Number(h.skorEsai) : "-", nilaiAkhir, ket]; }),
+          [], ["","","","","","Rata-rata","","","", Math.round(rows.reduce((s, h) => s + hitungNilaiAkhir(h), 0) / rows.length)],
+          ["","","","","","Nilai Tertinggi","","","", Math.max(...rows.map(h => hitungNilaiAkhir(h)))],
+          ["","","","","","Nilai Terendah","","","", Math.min(...rows.map(h => hitungNilaiAkhir(h)))],
+          ["","","","","","Jumlah Mahir/Cakap","","","", rows.filter(h => hitungNilaiAkhir(h) >= 66).length],
         ];
         const ws = window.XLSX.utils.aoa_to_sheet(wsData);
-        ws["!cols"] = [{wch:5},{wch:18},{wch:14},{wch:25},{wch:10},{wch:16},{wch:14},{wch:10},{wch:12},{wch:14}];
+        ws["!cols"] = [{wch:5},{wch:18},{wch:14},{wch:25},{wch:10},{wch:16},{wch:14},{wch:16},{wch:10},{wch:12},{wch:14}];
         const sheetName = getMapelKode(mapelNama).substring(0,31);
         window.XLSX.utils.book_append_sheet(wb, ws, sheetName);
       });
-      const wsGabungan = window.XLSX.utils.aoa_to_sheet([["No","Waktu","NISN","Nama","Kelas","Mapel","Asesmen","Skor Objektif","Skor Esai","Nilai Akhir","Keterangan"],
-        ...filtered.map((h, i) => { const nilaiAkhir = hitungNilaiAkhir(h); const ket = getKriteria(nilaiAkhir); return [i+1, h.waktu||"", h.nisn||"", h.nama||"", h.noAbsen||"", h.mapel||"", h.asesmen||"", Number(h.skorObjektif||0), h.skorEsai !== undefined && h.skorEsai !== "" ? Number(h.skorEsai) : "-", nilaiAkhir, ket]; })]);
-      wsGabungan["!cols"] = [{wch:5},{wch:18},{wch:14},{wch:25},{wch:10},{wch:20},{wch:16},{wch:14},{wch:10},{wch:12},{wch:14}];
+      const wsGabungan = window.XLSX.utils.aoa_to_sheet([["No","Waktu","NISN","Nama","Kelas","Mapel","Asesmen","Skor Objektif","Isian Singkat","Skor Esai","Nilai Akhir","Keterangan"],
+        ...filtered.map((h, i) => { const nilaiAkhir = hitungNilaiAkhir(h); const ket = getKriteria(nilaiAkhir); return [i+1, h.waktu||"", h.nisn||"", h.nama||"", h.noAbsen||"", h.mapel||"", h.asesmen||"", Number(h.skorObjektif||0), (() => { const si = statusIsian(h); return !si.ada ? "-" : si.selesai ? `${si.benar}/${si.total} benar` : "Belum dikoreksi"; })(), h.skorEsai !== undefined && h.skorEsai !== "" ? Number(h.skorEsai) : "-", nilaiAkhir, ket]; })]);
+      wsGabungan["!cols"] = [{wch:5},{wch:18},{wch:14},{wch:25},{wch:10},{wch:20},{wch:16},{wch:14},{wch:16},{wch:10},{wch:12},{wch:14}];
       window.XLSX.utils.book_append_sheet(wb, wsGabungan, "GABUNGAN");
       const tgl = new Date().toISOString().slice(0,10);
       window.XLSX.writeFile(wb, `Rekap_Hasil_Ujian_${tgl}.xlsx`);
@@ -3211,27 +3743,54 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
     } catch (err) { addToast("Gagal export: " + err.message, "error"); } finally { setExporting(false); }
   };
 
+  // Buka modal koreksi: isi awal dari koreksi yang sudah tersimpan (supaya edit tidak menimpa bagian lain)
+  const bukaKoreksi = (h) => {
+    const esaiLama = safeJSON(h.detailSkorEsai, {});
+    const isianLama = safeJSON(h.detailSkorIsian, {});
+    setSkorPerSoal(esaiLama && typeof esaiLama === "object" ? esaiLama : {});
+    setSkorIsian(isianLama && typeof isianLama === "object" ? isianLama : {});
+    setModalKoreksi(h);
+  };
+  const tutupKoreksi = () => { setModalKoreksi(null); setSkorPerSoal({}); setSkorIsian({}); };
+
   const handleSimpanKoreksi = async () => {
     if (!modalKoreksi) return;
     setSavingKoreksi(true);
     try {
-      // Skor guru: 1-10, konversi ke 0-100 untuk perhitungan nilai akhir
-      const nilaiPer100 = Object.fromEntries(
-        Object.entries(skorPerSoal).map(([k, v]) => [k, Math.round((Number(v) || 0) * 10)])
-      );
-      const totalEsai = Object.values(nilaiPer100).reduce((a,b) => a + b, 0);
-      const jumlahEsai = Object.keys(nilaiPer100).length;
-      const rerataSkorEsai = jumlahEsai > 0 ? Math.round(totalEsai / jumlahEsai) : 0;
-      const d = await FS.simpanKoreksiEsai({
-        nisn:modalKoreksi.nisn, mapel:modalKoreksi.mapel,
-        asesmen:modalKoreksi.asesmen, waktu:modalKoreksi.waktu,
-        skorEsai:rerataSkorEsai,
-        detailSkorEsai:JSON.stringify(skorPerSoal) // simpan skor asli 1-10
-      }, ns);
-      if (d.status==="success") { addToast("Koreksi berhasil disimpan!", "success"); setModalKoreksi(null); setSkorPerSoal({}); fetchHasil(filterMapel); }
+      const m = modalKoreksi;
+      const data = { nisn: m.nisn, mapel: m.mapel, asesmen: m.asesmen, waktu: m.waktu };
+
+      // Uraian/Esai: skor guru 1-10, dikonversi ke 0-100
+      if (isAdaEsai(m) && Object.keys(skorPerSoal).length > 0) {
+        const nilaiPer100 = Object.values(skorPerSoal).map(v => Math.round((Number(v) || 0) * 10));
+        data.skorEsai = Math.round(nilaiPer100.reduce((a, b) => a + b, 0) / nilaiPer100.length);
+        data.detailSkorEsai = JSON.stringify(skorPerSoal); // simpan skor asli 1-10
+      }
+
+      // Isian singkat: Benar = poin penuh, Salah = 0 → skor objektif dihitung ulang
+      const isianList = safeJSON(m.jawabanIsian, []);
+      if (isianList.length > 0 && Object.keys(skorIsian).length > 0) {
+        const dapatIsian = isianList.reduce((a, it, idx) => a + (Number(skorIsian[idx]) === 1 ? (Number(it.point) || 0) : 0), 0);
+        const maksIsian = Number(m.poinMaksIsian) || isianList.reduce((a, it) => a + (Number(it.point) || 0), 0);
+        data.detailSkorIsian = JSON.stringify(skorIsian);
+        data.skorObjektif = skorObjektifGabungan({ poinOtomatis: m.poinOtomatis, poinMaksOtomatis: m.poinMaksOtomatis, poinMaksIsian: maksIsian, dapatIsian });
+      }
+
+      const d = await FS.simpanKoreksiLengkap(data, ns);
+      if (d.status==="success") { addToast("Koreksi berhasil disimpan!", "success"); tutupKoreksi(); fetchHasil(filterMapel); }
       else addToast(d.message||"Gagal","error");
     } catch { addToast("Gagal terhubung","error"); } finally { setSavingKoreksi(false); }
   };
+
+  const isianListModal = modalKoreksi ? safeJSON(modalKoreksi.jawabanIsian, []) : [];
+  const adaEsaiModal = modalKoreksi ? !!isAdaEsai(modalKoreksi) : false;
+  const tandaiIsianCocok = () => {
+    const next = { ...skorIsian };
+    isianListModal.forEach((it, idx) => { if (next[idx] === undefined && cocokKunciIsian(it.jawaban, it.kunci)) next[idx] = 1; });
+    setSkorIsian(next);
+  };
+  const poinIsianModal = isianListModal.reduce((a, it, idx) => a + (Number(skorIsian[idx]) === 1 ? (Number(it.point) || 0) : 0), 0);
+  const poinMaksIsianModal = isianListModal.reduce((a, it) => a + (Number(it.point) || 0), 0);
 
   const asesmenTersedia = ["Semua", ...new Set(hasil.map(h=>h.asesmen).filter(Boolean))];
 
@@ -3272,11 +3831,13 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
       : filtered.length === 0 ? <div className="text-center py-10 text-slate-400">{hasil.length===0 ? "Belum ada hasil ujian." : "Tidak ada data yang cocok dengan filter."}</div>
       : <div className="overflow-x-auto" style={{ border: "1px solid #e2e8f0", borderRadius: "0" }}>
           <table className="w-full text-xs">
-            <thead><tr style={{ background: "#003082" }} className="text-white"><th className="px-3 py-3 text-left">Waktu</th><th className="px-3 py-3 text-left">NISN</th><th className="px-3 py-3 text-left">Nama</th><th className="px-3 py-3 text-left">Mapel</th><th className="px-3 py-3 text-left">Asesmen</th><th className="px-3 py-3 text-center">Skor Obj.</th><th className="px-3 py-3 text-center">Skor Esai</th><th className="px-3 py-3 text-center">Nilai Akhir</th><th className="px-3 py-3 text-center">Keterangan</th><th className="px-3 py-3 text-center">Aksi</th></tr></thead>
+            <thead><tr style={{ background: "#003082" }} className="text-white"><th className="px-3 py-3 text-left">Waktu</th><th className="px-3 py-3 text-left">NISN</th><th className="px-3 py-3 text-left">Nama</th><th className="px-3 py-3 text-left">Mapel</th><th className="px-3 py-3 text-left">Asesmen</th><th className="px-3 py-3 text-center">Skor Obj.</th><th className="px-3 py-3 text-center">Isian</th><th className="px-3 py-3 text-center">Skor Esai</th><th className="px-3 py-3 text-center">Nilai Akhir</th><th className="px-3 py-3 text-center">Keterangan</th><th className="px-3 py-3 text-center">Aksi</th></tr></thead>
             <tbody>{filtered.map((h, i) => {
               const nilaiAkhir = hitungNilaiAkhir(h);
-              const sudahKoreksi = h.skorEsai !== undefined && h.skorEsai !== "";
-              const adaEsai = h.adaEsai === "TRUE" || h.adaEsai === true || (h.jawabanEsai && h.jawabanEsai !== "" && h.jawabanEsai !== "[]");
+              const esaiSudah = h.skorEsai !== undefined && h.skorEsai !== "";
+              const adaEsai = isAdaEsai(h);
+              const si = statusIsian(h);
+              const sudahKoreksi = (adaEsai ? esaiSudah : true) && (si.ada ? si.selesai : true);
               const keterangan = getKriteria(nilaiAkhir);
               const ketStyle = { ...getKriteriaStyle(nilaiAkhir), borderRadius: "0" };
               return (
@@ -3287,7 +3848,8 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
                   <td className="px-3 py-2.5">{h.mapel}</td>
                   <td className="px-3 py-2.5">{h.asesmen}</td>
                   <td className="px-3 py-2.5 text-center font-bold" style={{ color: "#003082" }}>{h.skorObjektif ?? "-"}</td>
-                  <td className="px-3 py-2.5 text-center">{!adaEsai ? <span className="text-slate-300">—</span> : sudahKoreksi ? <span className="font-bold text-green-600">{h.skorEsai}</span> : <span className="font-bold" style={{ color: "#b45309" }}>Belum</span>}</td>
+                  <td className="px-3 py-2.5 text-center">{!si.ada ? <span className="text-slate-300">—</span> : si.selesai ? <span className="font-bold text-green-600" title={`${si.poinDapat} poin`}>{si.benar}/{si.total}</span> : <span className="font-bold" style={{ color: "#b45309" }}>Belum</span>}</td>
+                  <td className="px-3 py-2.5 text-center">{!adaEsai ? <span className="text-slate-300">—</span> : esaiSudah ? <span className="font-bold text-green-600">{h.skorEsai}</span> : <span className="font-bold" style={{ color: "#b45309" }}>Belum</span>}</td>
                   <td className="px-3 py-2.5 text-center"><span className="font-black text-sm" style={{ color: nilaiAkhir>=86 ? "#15803d" : nilaiAkhir>=66 ? "#003082" : nilaiAkhir>=41 ? "#b45309" : "#CC0000" }}>{nilaiAkhir}</span></td>
                   <td className="px-3 py-2.5 text-center"><span className="px-2 py-0.5 text-xs font-bold" style={ketStyle}>{keterangan}</span></td>
                   <td className="px-2 py-2 text-center" style={{ whiteSpace:"nowrap" }}>
@@ -3297,7 +3859,7 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
                         className="text-xs font-bold px-2 py-1"
                         style={{ background:"#eff6ff", color:"#003082", borderRadius:"0", border:"1px solid #93c5fd" }}
                         title="Download PDF">📥</button>
-                      {adaEsai && <button onClick={() => { setModalKoreksi(h); setSkorPerSoal({}); }} className="text-xs font-bold px-2 py-1" style={{ background: sudahKoreksi?"#f0fdf4":"#fff7ed", color: sudahKoreksi?"#15803d":"#b45309", borderRadius:"0", border:`1px solid ${sudahKoreksi?"#86efac":"#fcd34d"}` }} title={sudahKoreksi?"Edit Koreksi":"Koreksi Esai"}>{sudahKoreksi?"✏️":"📝"}</button>}
+                      {(adaEsai || si.ada) && <button onClick={() => bukaKoreksi(h)} className="text-xs font-bold px-2 py-1" style={{ background: sudahKoreksi?"#f0fdf4":"#fff7ed", color: sudahKoreksi?"#15803d":"#b45309", borderRadius:"0", border:`1px solid ${sudahKoreksi?"#86efac":"#fcd34d"}` }} title={sudahKoreksi?"Edit Koreksi":(si.ada && adaEsai ? "Koreksi Isian & Esai" : si.ada ? "Koreksi Isian" : "Koreksi Esai")}>{sudahKoreksi?"✏️":"📝"}</button>}
                       <button onClick={() => setKonfirmHapus(h)} className="text-xs font-bold px-2 py-1" style={{ background:"#fef2f2", color:"#CC0000", borderRadius:"0", border:"1px solid #fca5a5" }} title="Hapus">🗑</button>
                     </div>
                   </td>
@@ -3308,16 +3870,55 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
         </div>
       }
       {modalKoreksi && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={e=>{ if(e.target===e.currentTarget) setModalKoreksi(null); }}>
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={e=>{ if(e.target===e.currentTarget) tutupKoreksi(); }}>
           <div className="bg-white shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto" style={{ border: "2px solid #003082", borderRadius: "0" }}>
             <div className="sticky top-0 bg-white px-6 py-4 flex items-center justify-between" style={{ borderBottom: "3px solid #CC0000" }}>
               <div>
-                <h3 className="font-black uppercase tracking-wide" style={{ color: "#003082" }}>📝 Koreksi Esai</h3>
+                <h3 className="font-black uppercase tracking-wide" style={{ color: "#003082" }}>📝 Koreksi {isianListModal.length > 0 && adaEsaiModal ? "Isian & Esai" : isianListModal.length > 0 ? "Isian Singkat" : "Esai"}</h3>
                 <p className="text-xs text-slate-500">{modalKoreksi.nama} — {modalKoreksi.mapel} / {modalKoreksi.asesmen}</p>
               </div>
-              <button onClick={() => setModalKoreksi(null)} className="text-slate-400 hover:text-slate-600 text-2xl">×</button>
+              <button onClick={tutupKoreksi} className="text-slate-400 hover:text-slate-600 text-2xl">×</button>
             </div>
             <div className="p-6 space-y-5">
+              {isianListModal.length > 0 && (
+                <div className="p-4 space-y-3" style={{ background: "#fdf2f8", border: "1px solid #f9a8d4", borderLeft: "4px solid #be185d", borderRadius: "0" }}>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <p className="text-xs font-bold uppercase tracking-wide" style={{ color: "#9d174d" }}>Isian Singkat — koreksi Benar / Salah</p>
+                    <button type="button" onClick={tandaiIsianCocok} className="text-xs font-bold px-2 py-1" style={{ background: "#fff", color: "#9d174d", border: "1px solid #f9a8d4", borderRadius: "0" }} title="Hanya menandai Benar pada jawaban yang sama persis dengan kunci acuan. Tetap bisa Anda ubah.">✨ Tandai yang cocok dengan kunci</button>
+                  </div>
+                  {isianListModal.map((it, idx) => {
+                    const st = skorIsian[idx];
+                    const cocok = cocokKunciIsian(it.jawaban, it.kunci);
+                    const poin = Number(it.point) || 0;
+                    return (
+                      <div key={idx} className="bg-white p-3 space-y-2" style={{ border: `1px solid ${st === 1 ? "#86efac" : st === 0 ? "#fca5a5" : "#f9a8d4"}`, borderRadius: "0" }}>
+                        <div className="text-xs font-semibold text-slate-700">
+                          <span className="font-black" style={{ color: "#be185d" }}>Isian {idx + 1}:</span>
+                          <div className="mt-1 prose prose-sm max-w-none text-slate-700" style={{ lineHeight: "1.6" }} dangerouslySetInnerHTML={{ __html: it.soal || "" }} />
+                        </div>
+                        {it.kunci && (
+                          <div className="text-xs text-slate-600 p-2" style={{ background: "#f8fafc", borderLeft: "3px solid #94a3b8" }}>
+                            <span className="font-bold">Kunci acuan:</span> {String(it.kunci).split("|").map(x => x.trim()).filter(Boolean).join("  /  ")}
+                          </div>
+                        )}
+                        <div className="text-sm text-slate-900 p-2 font-semibold" style={{ background: "#fdf2f8", minHeight: "40px", wordBreak: "break-word" }}>
+                          {it.jawaban ? it.jawaban : <span className="text-slate-400 italic font-normal">(tidak dijawab)</span>}
+                        </div>
+                        {cocok && st === undefined && <p className="text-xs font-bold" style={{ color: "#15803d" }}>✨ Sama dengan kunci acuan</p>}
+                        <div className="grid grid-cols-2 gap-2">
+                          <button type="button" onClick={() => setSkorIsian(p => ({ ...p, [idx]: 1 }))} className="py-2.5 font-black text-sm" style={{ background: st === 1 ? "#16a34a" : "#f0fdf4", color: st === 1 ? "#fff" : "#15803d", border: "2px solid #16a34a", borderRadius: "0" }}>✓ Benar (+{poin})</button>
+                          <button type="button" onClick={() => setSkorIsian(p => ({ ...p, [idx]: 0 }))} className="py-2.5 font-black text-sm" style={{ background: st === 0 ? "#CC0000" : "#fef2f2", color: st === 0 ? "#fff" : "#CC0000", border: "2px solid #CC0000", borderRadius: "0" }}>✗ Salah (0)</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div className="flex items-center justify-between text-xs" style={{ color: "#9d174d" }}>
+                    <span>Sudah dikoreksi: <strong>{Object.keys(skorIsian).length}</strong> / {isianListModal.length}</span>
+                    <span>Poin isian: <strong>{poinIsianModal}</strong> / {poinMaksIsianModal}</span>
+                  </div>
+                </div>
+              )}
+              {adaEsaiModal && (
               <div className="p-4" style={{ background: "#fff7ed", border: "1px solid #fcd34d", borderLeft: "4px solid #d97706", borderRadius: "0" }}>
                 <p className="text-xs font-bold mb-2 uppercase tracking-wide" style={{ color: "#b45309" }}>Jawaban Esai Siswa</p>
                 {(() => {
@@ -3388,6 +3989,7 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
                   );
                 })()}
               </div>
+              )}
               {/* Ringkasan nilai esai */}
               {Object.keys(skorPerSoal).length > 0 && (() => {
                 const nilaiPer100 = Object.values(skorPerSoal).map(v => Math.round(Number(v||0)*10));
@@ -3404,8 +4006,8 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
                 );
               })()}
               <div className="flex gap-3">
-                <button onClick={()=>{setModalKoreksi(null);setSkorPerSoal({});}} className={btn("slate") + " flex-1"}>Batal</button>
-                <button onClick={handleSimpanKoreksi} disabled={savingKoreksi || Object.keys(skorPerSoal).length === 0} className={btn("green") + " flex-1"}>{savingKoreksi ? "Menyimpan..." : "✅ Simpan Koreksi"}</button>
+                <button onClick={tutupKoreksi} className={btn("slate") + " flex-1"}>Batal</button>
+                <button onClick={handleSimpanKoreksi} disabled={savingKoreksi || (Object.keys(skorPerSoal).length === 0 && Object.keys(skorIsian).length === 0)} className={btn("green") + " flex-1"}>{savingKoreksi ? "Menyimpan..." : "✅ Simpan Koreksi"}</button>
               </div>
             </div>
           </div>
@@ -4438,6 +5040,260 @@ function RenderHTML({ html, className = "" }) {
 // Jawaban & status pengiriman disimpan di localStorage per siswa/token,
 // dan HANYA dihapus setelah server mengonfirmasi hasil berhasil masuk.
 // ============================================================
+// ============================================================
+// KOMPONEN SISWA: KOTAK STIMULUS INTERAKTIF + MENJODOHKAN (sambung bulatan)
+// ============================================================
+const FONT_STIMULUS = [13, 15, 17, 20];
+const PALET_JODOH = ["#CC0000", "#003082", "#16a34a", "#d97706", "#7c3aed", "#0e7490"];
+const acakIndeks = (n) => { const a = [...Array(n).keys()]; for (let i = n - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+// Status pengisian untuk penanda nomor soal: kosong | sebagian | penuh
+function statusSoal(s, jwb) {
+  if (s.jenisSoal === "Menjodohkan") {
+    const n = safeJSON(s.opsi, []).length;
+    const isi = Array.isArray(jwb) ? jwb.filter(v => String(v || "").trim()).length : 0;
+    return isi === 0 ? "kosong" : isi < n ? "sebagian" : "penuh";
+  }
+  return adaJawaban(jwb) ? "penuh" : "kosong";
+}
+
+function ZoomGambar({ url, onClose }) {
+  const [lvl, setLvl] = useState(1);
+  const drive = isDriveUrl(url);
+  const fileId = drive ? extractDriveFileId(url) : null;
+  const tombol = { background: "rgba(255,255,255,0.15)", color: "#fff", border: "1px solid rgba(255,255,255,0.4)", borderRadius: 0, minWidth: 40, height: 36, fontWeight: 800 };
+  return (
+    <div className="fixed inset-0 flex flex-col" style={{ background: "rgba(0,0,0,0.92)", zIndex: 70 }}>
+      <div className="flex items-center justify-between px-3 py-2">
+        <span className="text-white text-sm font-bold">🖼 Gambar</span>
+        <div className="flex gap-2">
+          {!drive && <>
+            <button type="button" onClick={() => setLvl(l => Math.max(1, l - 0.5))} style={tombol} aria-label="Perkecil">−</button>
+            <button type="button" onClick={() => setLvl(l => Math.min(4, l + 0.5))} style={tombol} aria-label="Perbesar">＋</button>
+          </>}
+          <button type="button" onClick={onClose} style={{ ...tombol, padding: "0 12px" }}>✕ Tutup</button>
+        </div>
+      </div>
+      <div className="flex-1 overflow-auto" style={{ touchAction: "pan-x pan-y pinch-zoom" }}>
+        {drive
+          ? (fileId && <iframe src={`https://drive.google.com/file/d/${fileId}/preview`} title="Gambar" className="w-full h-full border-0" />)
+          : <img src={url} alt="Gambar soal" className="block mx-auto" style={{ width: `${lvl * 100}%`, maxWidth: "none" }} />}
+      </div>
+    </div>
+  );
+}
+
+// Kotak stimulus: bisa dilipat, ukuran huruf A−/A+, stabilo, gambar bisa diperbesar.
+// Urutan di dalam kotak: gambar (jika ada) → teks. Kalimat soal ada DI LUAR kotak.
+function StimulusBox({ judul, html, gambar, label, ui, setUI, fontIdx, setFontIdx }) {
+  const bodyRef = useRef(null);
+  const setUIRef = useRef(setUI);
+  setUIRef.current = setUI;
+  const [zoom, setZoom] = useState(false);
+  const tutup = !!ui.tutup;
+  const stabilo = !!ui.stabilo;
+  const adaStabilo = ui.html != null;
+  const htmlTampil = ui.html != null ? ui.html : html;
+
+  // Mode stabilo: setiap blok teks yang dipilih (sentuh-tahan atau seret) otomatis diberi warna
+  useEffect(() => {
+    if (!stabilo) return;
+    let timer = null;
+    const onSel = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const sel = window.getSelection();
+        const root = bodyRef.current;
+        if (!sel || !root || sel.rangeCount === 0 || sel.isCollapsed) return;
+        const range = sel.getRangeAt(0);
+        if (!root.contains(range.commonAncestorContainer)) return;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        const nodes = [];
+        while (walker.nextNode()) {
+          const n = walker.currentNode;
+          if (range.intersectsNode(n) && !n.parentElement?.closest?.(".katex") && n.textContent.trim()) nodes.push(n);
+        }
+        nodes.forEach(n => {
+          const st = n === range.startContainer ? range.startOffset : 0;
+          const en = n === range.endContainer ? range.endOffset : n.textContent.length;
+          if (en <= st) return;
+          const r = document.createRange();
+          r.setStart(n, st); r.setEnd(n, en);
+          if (!r.toString().trim()) return;
+          const mark = document.createElement("mark");
+          mark.style.background = "#fde047"; mark.style.color = "inherit"; mark.style.padding = "0 1px";
+          try { r.surroundContents(mark); } catch { /* abaikan seleksi yang tidak bisa dibungkus */ }
+        });
+        sel.removeAllRanges();
+        const inner = root.firstElementChild;
+        if (inner) setUIRef.current({ html: inner.innerHTML });
+      }, 500);
+    };
+    document.addEventListener("selectionchange", onSel);
+    return () => { clearTimeout(timer); document.removeEventListener("selectionchange", onSel); };
+  }, [stabilo]);
+
+  const btnAlat = { width: 34, height: 32, borderRadius: 0, fontWeight: 800, fontSize: 13, border: "1px solid rgba(255,255,255,0.45)", color: "#fff", background: "rgba(255,255,255,0.12)" };
+  return (
+    <div className="mx-4 mb-3" style={{ border: "2px solid #003082", background: "#f8fafc" }}>
+      <div className="flex items-center gap-2" style={{ background: "#003082", color: "#fff" }}>
+        <button type="button" onClick={() => setUI({ tutup: !tutup })} className="flex-1 min-w-0 flex items-center gap-2 px-3 py-2 text-left" aria-expanded={!tutup}>
+          <span>📖</span>
+          <span className="font-bold text-sm truncate">Bacaan</span>
+          <span className="ml-auto text-xs opacity-80 flex-shrink-0">{tutup ? "▼ buka" : "▲ lipat"}</span>
+        </button>
+        {!tutup && (
+          <div className="flex gap-1 pr-2 flex-shrink-0">
+            <button type="button" onClick={() => setFontIdx(i => Math.max(0, i - 1))} disabled={fontIdx === 0} style={{ ...btnAlat, opacity: fontIdx === 0 ? 0.4 : 1 }} aria-label="Perkecil huruf">A−</button>
+            <button type="button" onClick={() => setFontIdx(i => Math.min(FONT_STIMULUS.length - 1, i + 1))} disabled={fontIdx === FONT_STIMULUS.length - 1} style={{ ...btnAlat, opacity: fontIdx === FONT_STIMULUS.length - 1 ? 0.4 : 1 }} aria-label="Perbesar huruf">A+</button>
+            <button type="button" onClick={() => setUI({ stabilo: !stabilo })} style={{ ...btnAlat, background: stabilo ? "#fde047" : btnAlat.background, color: stabilo ? "#713f12" : "#fff" }} aria-pressed={stabilo} aria-label="Stabilo">🖍</button>
+          </div>
+        )}
+      </div>
+      {label && !tutup && <div className="px-3 py-1 text-xs" style={{ background: "#dbeafe", color: "#1e3a8a" }}>{label}</div>}
+      {!tutup && (
+        <div className="p-3 space-y-3">
+          {gambar && gambar.trim() && (
+            <div>
+              <div onClick={() => setZoom(true)} className="cursor-zoom-in relative" style={{ background: "#fff", border: "1px solid #e2e8f0" }}>
+                <GambarSoal url={gambar} alt="Gambar stimulus" />
+                <span className="absolute bottom-1 right-1 text-xs px-2 py-0.5 font-bold" style={{ background: "rgba(0,0,0,0.6)", color: "#fff" }}>🔍 ketuk untuk memperbesar</span>
+              </div>
+              {zoom && <ZoomGambar url={gambar} onClose={() => setZoom(false)} />}
+            </div>
+          )}
+          {stabilo && (
+            <p className="text-xs px-2 py-1" style={{ background: "#fef9c3", color: "#713f12", border: "1px solid #facc15" }}>
+              🖍 Stabilo aktif — tahan lalu geser pada teks untuk menandai.
+              {adaStabilo && <button type="button" onClick={() => setUI({ html: null })} className="ml-2 underline font-bold">Hapus tanda</button>}
+            </p>
+          )}
+          <div ref={bodyRef} className="text-slate-800" style={{ fontSize: FONT_STIMULUS[fontIdx], lineHeight: 1.7 }}>
+            <RenderHTML html={htmlTampil} />
+          </div>
+          {!stabilo && adaStabilo && (
+            <button type="button" onClick={() => setUI({ html: null })} className="text-xs underline" style={{ color: "#64748b" }}>Hapus semua tanda stabilo</button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Menjodohkan: ketuk bulatan premis (kiri) lalu bulatan pilihan (kanan) → garis tersambung.
+// Ketuk pilihan yang sudah tersambung (tanpa premis aktif) untuk melepas.
+function MatchingQuestion({ premis, pilihan, urutan, value, onChange }) {
+  const wrapRef = useRef(null);
+  const dotsL = useRef([]);
+  const dotsR = useRef([]);
+  const [aktif, setAktif] = useState(null);
+  const [garis, setGaris] = useState([]);
+  const tampil = urutan.map(i => pilihan[i]);
+  const val = premis.map((_, i) => value[i] || "");
+  const kunciRender = val.join("¦") + "|" + tampil.join("¦");
+
+  const hitung = useCallback(() => {
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    const wb = wrap.getBoundingClientRect();
+    const hasil = [];
+    premis.forEach((_, i) => {
+      const t = val[i];
+      if (!t) return;
+      const rIdx = tampil.indexOf(t);
+      const a = dotsL.current[i], b = dotsR.current[rIdx];
+      if (rIdx < 0 || !a || !b) return;
+      const ar = a.getBoundingClientRect(), br = b.getBoundingClientRect();
+      hasil.push({ i, x1: ar.left + ar.width / 2 - wb.left, y1: ar.top + ar.height / 2 - wb.top, x2: br.left + br.width / 2 - wb.left, y2: br.top + br.height / 2 - wb.top });
+    });
+    setGaris(hasil);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kunciRender]);
+
+  useLayoutEffect(() => { hitung(); }, [hitung]);
+  useEffect(() => {
+    const wrap = wrapRef.current;
+    if (!wrap || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => hitung());
+    ro.observe(wrap);
+    return () => ro.disconnect();
+  }, [hitung]);
+
+  const klikPremis = (i) => setAktif(a => (a === i ? null : i));
+  const klikPilihan = (rIdx) => {
+    const t = tampil[rIdx];
+    const arr = [...val];
+    if (aktif !== null) {
+      for (let k = 0; k < arr.length; k++) if (arr[k] === t) arr[k] = ""; // 1 pilihan hanya untuk 1 premis
+      arr[aktif] = t;
+      onChange(arr);
+      setAktif(null);
+    } else {
+      const k = arr.indexOf(t);
+      if (k >= 0) { arr[k] = ""; onChange(arr); }
+    }
+  };
+  const terisi = val.filter(Boolean).length;
+  const warnaPremis = (i) => PALET_JODOH[i % PALET_JODOH.length];
+
+  return (
+    <div className="space-y-2">
+      <p className="text-xs font-bold px-3 py-1.5" style={{ color: "#0e7490", background: "#ecfeff", border: "1px solid #67e8f9", borderRadius: 0 }}>
+        🔗 Ketuk satu <strong>premis</strong> (kiri), lalu ketuk <strong>pilihan</strong> (kanan) pasangannya. Ketuk pilihan yang sudah tersambung untuk melepasnya.
+      </p>
+      <div ref={wrapRef} className="relative select-none" style={{ touchAction: "manipulation" }}>
+        <div className="grid items-start" style={{ gridTemplateColumns: "minmax(0,1fr) 48px minmax(0,1fr)" }}>
+          {/* Kolom premis */}
+          <div className="space-y-3" style={{ gridColumn: 1 }}>
+            {premis.map((p, i) => {
+              const w = warnaPremis(i);
+              const nyambung = !!val[i];
+              const on = aktif === i;
+              return (
+                <button key={i} type="button" onClick={() => klikPremis(i)} className="relative w-full text-left flex items-start gap-2 px-2 py-2"
+                  style={{ minHeight: 48, border: `2px solid ${on || nyambung ? w : "#d1d5db"}`, background: on ? `${w}22` : nyambung ? `${w}0f` : "#fff", boxShadow: on ? `0 0 0 3px ${w}55` : "none", borderRadius: 0 }}>
+                  <span className="w-6 h-6 text-xs font-extrabold flex items-center justify-center flex-shrink-0" style={{ background: w, color: "#fff" }}>{i + 1}</span>
+                  <span className="text-[13px] leading-snug text-slate-800 break-words min-w-0" style={{ paddingRight: 8 }}><MathText text={getOpsiText(p)} /></span>
+                  <span ref={el => { dotsL.current[i] = el; }} className="absolute rounded-full" style={{ width: 16, height: 16, right: -9, top: "50%", transform: "translateY(-50%)", background: nyambung || on ? w : "#fff", border: `3px solid ${w}`, zIndex: 2 }} />
+                </button>
+              );
+            })}
+          </div>
+          <div style={{ gridColumn: 2 }} />
+          {/* Kolom pilihan */}
+          <div className="space-y-3" style={{ gridColumn: 3 }}>
+            {tampil.map((t, rIdx) => {
+              const k = val.indexOf(t);
+              const nyambung = k >= 0;
+              const w = nyambung ? warnaPremis(k) : "#94a3b8";
+              return (
+                <button key={rIdx} type="button" onClick={() => klikPilihan(rIdx)} className="relative w-full text-left flex items-start gap-2 px-2 py-2"
+                  style={{ minHeight: 48, border: `2px solid ${nyambung ? w : aktif !== null ? "#0e7490" : "#d1d5db"}`, background: nyambung ? `${w}0f` : "#fff", borderRadius: 0 }}>
+                  <span className="absolute rounded-full" ref={el => { dotsR.current[rIdx] = el; }} style={{ width: 16, height: 16, left: -9, top: "50%", transform: "translateY(-50%)", background: nyambung ? w : "#fff", border: `3px solid ${w}`, zIndex: 2 }} />
+                  <span className="text-[13px] leading-snug text-slate-800 break-words min-w-0 flex-1" style={{ paddingLeft: 8 }}><MathText text={getOpsiText(t)} /></span>
+                  {nyambung && <span className="w-5 h-5 text-[11px] font-extrabold flex items-center justify-center flex-shrink-0 rounded-full" style={{ background: w, color: "#fff" }} title={`Tersambung ke premis ${k + 1}`}>{k + 1}</span>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <svg className="absolute inset-0 pointer-events-none" width="100%" height="100%" style={{ overflow: "visible", zIndex: 1 }}>
+          {garis.map(g => {
+            const mx = (g.x1 + g.x2) / 2;
+            return <path key={g.i} d={`M ${g.x1} ${g.y1} C ${mx} ${g.y1}, ${mx} ${g.y2}, ${g.x2} ${g.y2}`} stroke={warnaPremis(g.i)} strokeWidth="3" fill="none" strokeLinecap="round" />;
+          })}
+        </svg>
+      </div>
+      <div className="flex items-center justify-between text-xs">
+        <span className="font-semibold" style={{ color: terisi === premis.length ? "#16a34a" : "#64748b" }}>
+          {aktif !== null ? `Premis ${aktif + 1} dipilih — sekarang ketuk pilihan di kanan` : `${terisi} dari ${premis.length} premis sudah dipasangkan`}
+        </span>
+        {terisi > 0 && <button type="button" onClick={() => { onChange(premis.map(() => "")); setAktif(null); }} className="font-bold underline" style={{ color: "#CC0000" }}>↺ Ulangi</button>}
+      </div>
+    </div>
+  );
+}
+
 function progresKeyUjian(siswa, ns) {
   return `ujianProgress_${ns || ""}_${siswa?.token || ""}_${siswa?.nisn || siswa?.nama || ""}`;
 }
@@ -4475,6 +5331,16 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
   const [syncStatus, setSyncStatus] = useState("idle");
   const timerRef = useRef(null);
   const MAX_VIOLATION = 3;
+  // Kotak stimulus (lipat/stabilo per stimulus), ukuran huruf, dan urutan acak pilihan menjodohkan
+  const [stimUI, setStimUI] = useState({});
+  const [stimFont, setStimFont] = useState(1);
+  const urutanPilihanRef = useRef({});
+  const urutanPilihan = (sl) => {
+    const n = safeJSON(sl.pilihan, []).length;
+    const cur = urutanPilihanRef.current[sl.id];
+    if (!cur || cur.length !== n) urutanPilihanRef.current[sl.id] = acakIndeks(n);
+    return urutanPilihanRef.current[sl.id];
+  };
 
   const [showKonfirmasi, setShowKonfirmasi] = useState(!saved);
   const [ujianDimulai, setUjianDimulai] = useState(!!saved);
@@ -4646,65 +5512,16 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
 
   const formatWaktu = s => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
-  // Hitung nilai objektif
-  const hitungNilai = () => {
-    let totalPoint = 0, didapatPoint = 0;
-    const detail = [];
-    let adaEsai = false;
-    soalList.forEach((s, idx) => {
-      const pt = Number(s.point) || 0;
-      totalPoint += pt;
-      const jwb = jawaban[s.id];
-
-      if (s.jenisSoal === "Uraian/Esai") {
-        adaEsai = true;
-        detail.push({ no: idx + 1, jenis: "Esai", dapat: 0, max: pt, ket: jwb ? "Dijawab (menunggu koreksi)" : "Tidak dijawab" });
-        return;
-      }
-
-      const benar = JSON.parse(s.jawabanBenar || "[]");
-      if (!jwb) {
-        detail.push({ no: idx + 1, jenis: s.jenisSoal, dapat: 0, max: pt, ket: "Tidak dijawab" });
-        return;
-      }
-
-      if (s.jenisSoal === "Pilihan Ganda") {
-        const dapat = jwb[0] === benar[0] ? pt : 0;
-        didapatPoint += dapat;
-        detail.push({ no: idx + 1, jenis: "PG", dapat, max: pt, ket: dapat > 0 ? "Benar" : "Salah" });
-      } else if (s.jenisSoal === "Pilihan Ganda Kompleks") {
-        const opsiAll = JSON.parse(s.opsi || "[]");
-        const jml = opsiAll.length;
-        if (!jml) return;
-        // PGK: tanpa nilai parsial. Poin penuh hanya jika SEMUA opsi sesuai kunci, selain itu 0.
-        let skor = 0;
-        opsiAll.forEach(o => { const t = getOpsiText(o); if (benar.includes(t) === jwb.includes(t)) skor++; });
-        const sesuaiKunci = skor === jml;
-        const dapat = sesuaiKunci ? pt : 0;
-        didapatPoint += dapat;
-        detail.push({ no: idx + 1, jenis: "PGK", dapat, max: pt, ket: sesuaiKunci ? "Benar" : "Salah (tidak sesuai kunci)" });
-      } else {
-        const jml = benar.length;
-        if (!jml) return;
-        let skor = 0;
-        benar.forEach((jb, i) => { if (jwb[i] === jb) skor++; });
-        const dapat = Math.round((pt * skor / jml) * 100) / 100;
-        didapatPoint += dapat;
-        detail.push({ no: idx + 1, jenis: "B/S", dapat, max: pt, ket: `${skor}/${jml} benar` });
-      }
-    });
-    didapatPoint = Math.round(didapatPoint * 100) / 100;
-    const totalObjektif = soalList.filter(s => s.jenisSoal !== "Uraian/Esai").reduce((a, s) => a + Number(s.point || 0), 0);
-    const nilai = totalObjektif > 0 ? Math.round((didapatPoint / totalObjektif) * 100) : 0;
-    return { totalPoint, didapatPoint, nilai, detail, adaEsai };
-  };
+  // Hitung nilai (otomatis). Isian Singkat & Uraian dikoreksi manual oleh guru.
+  const hitungNilai = () => hitungSkorUjian(soalList, jawaban);
 
   // Submit ujian
   const handleSubmit = async (autoSubmit = false) => {
     if (submitted) return;
     clearInterval(timerRef.current);
-    const { nilai, didapatPoint, totalPoint, detail, adaEsai } = hitungNilai();
-    const hasil = { nilai, didapatPoint, totalPoint, detail, adaEsai };
+    const hh = hitungNilai();
+    const { nilai, didapatPoint, totalPoint, detail, adaEsai, adaIsian } = hh;
+    const hasil = { nilai, didapatPoint, totalPoint, detail, adaEsai, adaIsian, poinOtomatis: hh.poinOtomatis, poinMaksOtomatis: hh.poinMaksOtomatis, poinMaksIsian: hh.poinMaksIsian };
     setHasilAkhir(hasil);
     setSubmitted(true);
 
@@ -4712,13 +5529,24 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
       .filter(s => s.jenisSoal === "Uraian/Esai")
       .map((s) => ({ soal: s.soal, referensi: s.jawabanReferensi || "", jawaban: jawaban[s.id] || "" }));
 
+    // Isian Singkat: jawaban + kunci acuan dikirim agar guru bisa koreksi Benar/Salah
+    const jawabanIsianList = soalList
+      .filter(s => s.jenisSoal === "Isian Singkat")
+      .map((s) => ({ soal: s.soal, kunci: s.jawabanReferensi || "", jawaban: jawaban[s.id] || "", point: Number(s.point) || 0 }));
+
     // Simpan detail jawaban per soal agar bisa dipakai untuk PDF guru
     const detailJawaban = {};
-    soalList.forEach(s => { detailJawaban[s.id] = { jawaban: jawaban[s.id]||[], jenis: s.jenisSoal, soal: s.soal||"", opsi: s.opsi||"[]", jawabanBenar: s.jawabanBenar||"[]", point: s.point||0 }; });
+    soalList.forEach(s => { detailJawaban[s.id] = { jawaban: jawaban[s.id]||[], jenis: s.jenisSoal, soal: s.soal||"", opsi: s.opsi||"[]", pilihan: s.pilihan||"[]", jawabanBenar: s.jawabanBenar||"[]", kunci: s.jawabanReferensi||"", point: s.point||0 }; });
+    // Nilai di server: isian yang belum dikoreksi dihitung 0 sampai guru mengoreksi
+    const nilaiServer = adaIsian
+      ? skorObjektifGabungan({ poinOtomatis: hh.poinOtomatis, poinMaksOtomatis: hh.poinMaksOtomatis, poinMaksIsian: hh.poinMaksIsian, dapatIsian: 0 })
+      : nilai;
     const payload = {
       nama: siswa.nama, nisn: siswa.nisn, noAbsen: siswa.noAbsen,
       mapel: siswa.mapel, asesmen: siswa.asesmen,
-      nilai, adaEsai,
+      nilai: nilaiServer, adaEsai, adaIsian,
+      poinOtomatis: hh.poinOtomatis, poinMaksOtomatis: hh.poinMaksOtomatis, poinMaksIsian: hh.poinMaksIsian,
+      jawabanIsian: adaIsian ? JSON.stringify(jawabanIsianList) : "",
       jawabanEsai: adaEsai ? JSON.stringify(jawabanEsaiList) : "",
       detailJawaban: JSON.stringify(detailJawaban),
       token: siswa.token,
@@ -4838,8 +5666,9 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
         <div className="bg-white shadow-xl overflow-hidden" style={{ border: "2px solid #003082", borderRadius: "0" }}>
           <div style={{ background: hasilAkhir.nilai >= 75 ? "linear-gradient(135deg,#16a34a,#15803d)" : hasilAkhir.nilai >= 50 ? "linear-gradient(135deg,#d97706,#b45309)" : "linear-gradient(135deg,#CC0000,#8B0000)", padding: "32px 24px", textAlign: "center", borderBottom: "4px solid #003082" }}>
             <div className="text-6xl mb-3">{hasilAkhir.nilai >= 75 ? "🎉" : hasilAkhir.nilai >= 50 ? "👍" : "📚"}</div>
-            <p className="text-white/80 text-sm font-medium uppercase tracking-widest">Nilai Kamu</p>
-            <p className="text-7xl font-black text-white" style={{ fontFamily: "'Georgia', serif" }}>{hasilAkhir.nilai}</p>
+            <p className="text-white/80 text-sm font-medium uppercase tracking-widest">{hasilAkhir.adaIsian ? "Nilai Sementara" : "Nilai Kamu"}</p>
+            <p className="text-7xl font-black text-white" style={{ fontFamily: "'Georgia', serif" }}>{hasilAkhir.adaIsian && !hasilAkhir.poinMaksOtomatis ? "—" : hasilAkhir.nilai}</p>
+            {hasilAkhir.adaIsian && <p className="text-white/80 text-xs mt-1">dari soal yang dinilai otomatis</p>}
           </div>
           <div className="p-6 space-y-4">
             <p className="font-black text-slate-800 text-lg text-center uppercase tracking-wide">{siswa.nama}</p>
@@ -4847,7 +5676,7 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
               {[
                 { label: "Mapel", val: siswa.mapel },
                 { label: "Asesmen", val: siswa.asesmen },
-                { label: "Point", val: `${hasilAkhir.didapatPoint} / ${hasilAkhir.totalPoint}` },
+                { label: hasilAkhir.adaIsian ? "Poin Otomatis" : "Point", val: `${hasilAkhir.didapatPoint} / ${hasilAkhir.totalPoint}` },
                 { label: "Jumlah Soal", val: `${soalList.length} soal` }
               ].map(s => (
                 <div key={s.label} className="p-3" style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: "0" }}>
@@ -4862,14 +5691,21 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
                 {hasilAkhir.detail.map(d => (
                   <div key={d.no} className="flex items-center justify-between text-xs">
                     <span className="text-slate-500">Soal {d.no} <span className="text-slate-400">({d.jenis})</span></span>
-                    <span className="font-medium text-slate-700">{d.ket} → {d.dapat}/{d.max} poin</span>
+                    <span className="font-medium text-slate-700">{d.manual ? d.ket : `${d.ket} → ${d.dapat}/${d.max} poin`}</span>
                   </div>
                 ))}
               </div>
             </div>
+            {!hasilAkhir.adaIsian && (
             <div className="p-3 text-sm font-bold text-center" style={{ background: hasilAkhir.nilai >= 75 ? "#f0fdf4" : hasilAkhir.nilai >= 50 ? "#fff7ed" : "#fef2f2", color: hasilAkhir.nilai >= 75 ? "#15803d" : hasilAkhir.nilai >= 50 ? "#b45309" : "#CC0000", border: `1px solid ${hasilAkhir.nilai >= 75 ? "#86efac" : hasilAkhir.nilai >= 50 ? "#fcd34d" : "#fca5a5"}`, borderRadius: "0" }}>
               {hasilAkhir.nilai >= 75 ? "🌟 Luar biasa! Kamu berhasil!" : hasilAkhir.nilai >= 50 ? "👍 Cukup baik! Terus belajar ya!" : "📖 Jangan menyerah, belajar lebih giat!"}
             </div>
+            )}
+            {hasilAkhir.adaIsian && (
+              <div className="p-3 text-xs text-center" style={{ background: "#fdf2f8", border: "1px solid #f9a8d4", color: "#9d174d", borderRadius: "0" }}>
+                ✍️ <strong>Ada soal isian singkat</strong> — jawabanmu dikoreksi oleh guru. Nilai akhir diumumkan setelah guru selesai mengoreksi.
+              </div>
+            )}
             {hasilAkhir.adaEsai && (
               <div className="p-3 text-xs text-center" style={{ background: "#eff6ff", border: "1px solid #93c5fd", color: "#003082", borderRadius: "0" }}>
                 ✏️ <strong>Ada soal uraian</strong> — nilai akhir akan diperbarui setelah guru mengoreksi jawaban esaimu.
@@ -4937,7 +5773,7 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
         </div>
         <div className="flex flex-wrap gap-1.5">
           {soalList.map((s, i) => (
-            <button key={i} onClick={() => setCurrentIdx(i)} className={`w-8 h-8 text-xs font-bold transition-colors ${i === currentIdx ? "text-white" : jawaban[s.id] ? "text-green-700 border border-green-300" : "text-slate-500"}`} style={{ background: i === currentIdx ? "#CC0000" : jawaban[s.id] ? "#dcfce7" : "#f1f5f9", borderRadius: "0" }}>
+            <button key={i} onClick={() => setCurrentIdx(i)} className={`w-8 h-8 text-xs font-bold transition-colors ${i === currentIdx ? "text-white" : statusSoal(s, jawaban[s.id]) === "penuh" ? "text-green-700 border border-green-300" : statusSoal(s, jawaban[s.id]) === "sebagian" ? "text-amber-700 border border-amber-300" : "text-slate-500"}`} style={{ background: i === currentIdx ? "#CC0000" : statusSoal(s, jawaban[s.id]) === "penuh" ? "#dcfce7" : statusSoal(s, jawaban[s.id]) === "sebagian" ? "#fef3c7" : "#f1f5f9", borderRadius: "0" }}>
               {i + 1}
             </button>
           ))}
@@ -4958,12 +5794,30 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
           {soal.jenisSoal === "Uraian/Esai" && (
             <span className="text-xs px-2 py-0.5 font-bold" style={{ background: "#fff7ed", color: "#9a3412", border: "1px solid #ea580c", borderRadius: "0" }}>✏️ Koreksi manual</span>
           )}
+          {soal.jenisSoal === "Isian Singkat" && (
+            <span className="text-xs px-2 py-0.5 font-bold" style={{ background: "#fff7ed", color: "#9a3412", border: "1px solid #ea580c", borderRadius: "0" }}>✏️ Dikoreksi guru</span>
+          )}
         </div>
 
         {/* Gambar soal — di atas teks soal, tepat di bawah nomor */}
-        {soal.gambar && soal.gambar.trim() && (
+        {soal.stimulus && soal.stimulus.trim() ? (() => {
+          const kunciStim = soal.stimulusId || soal.id;
+          const nomorGrup = soal.stimulusId ? soalList.map((x, ix) => x.stimulusId === soal.stimulusId ? ix + 1 : null).filter(Boolean) : [];
+          const labelGrup = nomorGrup.length > 1 ? `Teks ini dipakai untuk soal ${nomorGrup.join(", ")}` : "";
+          return (
+            <StimulusBox
+              html={soal.stimulus}
+              gambar={soal.gambar}
+              label={labelGrup}
+              ui={stimUI[kunciStim] || {}}
+              setUI={(patch) => setStimUI(prev => ({ ...prev, [kunciStim]: { ...(prev[kunciStim] || {}), ...patch } }))}
+              fontIdx={stimFont}
+              setFontIdx={setStimFont}
+            />
+          );
+        })() : (soal.gambar && soal.gambar.trim() && (
           <div className="px-4 pb-3"><GambarSoal url={soal.gambar} alt="Gambar soal" /></div>
-        )}
+        ))}
 
         {/* Teks soal — full width, tidak disempitkan oleh nomor di samping */}
         <div className="px-4 pb-3 text-slate-800 font-medium leading-relaxed prose prose-sm max-w-none text-base">
@@ -5052,6 +5906,42 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
           </div>
         )}
 
+        {/* Menjodohkan */}
+        {soal.jenisSoal === "Menjodohkan" && (
+          <MatchingQuestion
+            key={soal.id}
+            premis={opsiList}
+            pilihan={safeJSON(soal.pilihan, [])}
+            urutan={urutanPilihan(soal)}
+            value={Array.isArray(jawaban[soal.id]) ? jawaban[soal.id] : []}
+            onChange={(arr) => setJawaban(p => ({ ...p, [soal.id]: arr }))}
+          />
+        )}
+
+        {/* Isian Singkat */}
+        {soal.jenisSoal === "Isian Singkat" && (
+          <div className="space-y-2">
+            <p className="text-xs font-bold px-3 py-1.5" style={{ color: "#9d174d", background: "#fdf2f8", border: "1px solid #f9a8d4", borderRadius: "0" }}>
+              ✍️ Ketik jawaban singkatmu di bawah ini. Jawaban dikoreksi oleh guru.
+            </p>
+            <input
+              type="text"
+              value={typeof jawaban[soal.id] === "string" ? jawaban[soal.id] : ""}
+              onChange={e => setJawaban(p => ({ ...p, [soal.id]: e.target.value }))}
+              maxLength={150}
+              autoComplete="off" autoCorrect="off" autoCapitalize="none" spellCheck={false}
+              placeholder="Ketik jawabanmu di sini..."
+              className="w-full px-4 py-3 text-base text-slate-800 focus:outline-none"
+              style={{ border: "2px solid #be185d", borderRadius: "0" }}
+            />
+            <div className="flex justify-end text-xs">
+              <span className={adaJawaban(jawaban[soal.id]) ? "font-semibold" : "text-slate-400"} style={{ color: adaJawaban(jawaban[soal.id]) ? "#16a34a" : undefined }}>
+                {adaJawaban(jawaban[soal.id]) ? "✓ Sudah dijawab" : "Belum dijawab"}
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Uraian/Esai */}
         {soal.jenisSoal === "Uraian/Esai" && (
           <div className="space-y-3">
@@ -5092,7 +5982,7 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
           </button>
         )}
       </div>
-      <p className="text-center text-xs text-slate-400 mt-3">Terjawab: {Object.keys(jawaban).length}/{soalList.length} soal</p>
+      <p className="text-center text-xs text-slate-400 mt-3">Terjawab: {soalList.filter(s => adaJawaban(jawaban[s.id])).length}/{soalList.length} soal</p>
     </div>
   );
 }

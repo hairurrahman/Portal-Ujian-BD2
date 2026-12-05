@@ -437,14 +437,25 @@ export async function getSoal({ mapel, asesmen, token }, ns = "") {
     const objektif = soalList.filter(s => s.jenisSoal !== "Uraian/Esai");
     const urai     = soalList.filter(s => s.jenisSoal === "Uraian/Esai");
 
-    // Acak semua soal objektif (PG, PG Kompleks, Benar/Salah) sekaligus
-    for (let i = objektif.length - 1; i > 0; i--) {
+    // Acak soal objektif (PG, PGK, B/S, Menjodohkan, Isian). Soal yang memakai stimulus
+    // bersama (stimulusId sama) dijaga tetap berurutan sebagai satu kelompok; yang diacak
+    // adalah urutan antarkelompok.
+    const urutAsli = (arr) => arr.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const unit = [];
+    const grup = new Map();
+    for (const s of urutAsli(objektif)) {
+      if (s.stimulusId) {
+        if (!grup.has(s.stimulusId)) { const u = []; grup.set(s.stimulusId, u); unit.push(u); }
+        grup.get(s.stimulusId).push(s);
+      } else unit.push([s]);
+    }
+    for (let i = unit.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
-      [objektif[i], objektif[j]] = [objektif[j], objektif[i]];
+      [unit[i], unit[j]] = [unit[j], unit[i]];
     }
 
-    // Uraian tidak diacak, selalu di akhir
-    return { status:"success", soal:[...objektif, ...urai] };
+    // Uraian tidak diacak, selalu di akhir (urut sesuai pembuatan)
+    return { status:"success", soal:[...unit.flat(), ...urutAsli(urai)] };
   } catch(e) { return { status:"error", message:e.message }; }
 }
 export async function getSoalGuru({ mapel, asesmen }, ns = "") {
@@ -454,7 +465,7 @@ export async function getSoalGuru({ mapel, asesmen }, ns = "") {
     return { status:"success", soal: soalList };
   } catch(e) { return { status:"error", message:e.message }; }
 }
-export async function tambahSoal({ mapel, asesmen, soal, gambar, jenisSoal, opsi, jawabanBenar, point, jawabanReferensi }, ns = "") {
+export async function tambahSoal({ mapel, asesmen, soal, gambar, jenisSoal, opsi, jawabanBenar, point, jawabanReferensi, pilihan, stimulus, stimulusJudul, stimulusId }, ns = "") {
   try {
     const colId = soalCollectionId(ns, mapel, asesmen);
     const id = genId();
@@ -462,19 +473,36 @@ export async function tambahSoal({ mapel, asesmen, soal, gambar, jenisSoal, opsi
       id, soal, gambar:gambar||"", jenisSoal, opsi:opsi||"[]",
       jawabanBenar:jawabanBenar||"[]", point:Number(point)||0,
       jawabanReferensi:jawabanReferensi||"", mapel, asesmen,
+      pilihan:pilihan||"[]",
+      stimulus:stimulus||"", stimulusJudul:stimulusJudul||"", stimulusId:stimulusId||"",
     });
     return { status:"success", message:"Soal berhasil disimpan", id };
   } catch(e) { return { status:"error", message:e.message }; }
 }
-export async function editSoal({ id, mapel, asesmen, soal, gambar, jenisSoal, opsi, jawabanBenar, point, jawabanReferensi }, ns = "") {
+export async function editSoal({ id, mapel, asesmen, soal, gambar, jenisSoal, opsi, jawabanBenar, point, jawabanReferensi, pilihan, stimulus, stimulusJudul, stimulusId }, ns = "") {
   try {
     const colId = soalCollectionId(ns, mapel, asesmen);
     await fsPatch(`${colId}/${id}`, {
       soal, gambar:gambar||"", jenisSoal,
       opsi:opsi||"[]", jawabanBenar:jawabanBenar||"[]",
       point:Number(point)||0, jawabanReferensi:jawabanReferensi||"",
-    }, ["soal","gambar","jenisSoal","opsi","jawabanBenar","point","jawabanReferensi"]);
+      pilihan:pilihan||"[]",
+      stimulus:stimulus||"", stimulusJudul:stimulusJudul||"", stimulusId:stimulusId||"",
+    }, ["soal","gambar","jenisSoal","opsi","jawabanBenar","point","jawabanReferensi","pilihan","stimulus","stimulusJudul","stimulusId"]);
     return { status:"success", message:"Soal berhasil diperbarui." };
+  } catch(e) { return { status:"error", message:e.message }; }
+}
+// Terapkan judul + isi stimulus ke SEMUA soal yang memakai stimulusId yang sama
+export async function updateStimulusGrup({ mapel, asesmen, stimulusId, stimulus, stimulusJudul }, ns = "") {
+  try {
+    if (!stimulusId) return { status:"success", diperbarui:0 };
+    const colId = soalCollectionId(ns, mapel, asesmen);
+    const semua = await fsList(colId);
+    const target = semua.filter(s => s.stimulusId === stimulusId);
+    for (const s of target) {
+      await fsPatch(`${colId}/${s.id}`, { stimulus: stimulus||"", stimulusJudul: stimulusJudul||"" }, ["stimulus","stimulusJudul"]);
+    }
+    return { status:"success", diperbarui: target.length };
   } catch(e) { return { status:"error", message:e.message }; }
 }
 export async function hapusSoal({ id, mapel, asesmen }, ns = "") {
@@ -492,15 +520,22 @@ export async function simpanHasil(p, ns = "") {
   try {
     const waktu = p.waktu || new Date().toLocaleString("id-ID");
     const adaEsai = p.adaEsai === true || p.adaEsai === "true";
+    const adaIsian = p.adaIsian === true || p.adaIsian === "true";
     const docId = hasilDocId(p.nisn, p.mapel, p.asesmen, waktu);
     const payload = {
       nama:p.nama||"", nisn:String(p.nisn||""), noAbsen:String(p.noAbsen||""),
       mapel:p.mapel||"", asesmen:p.asesmen||"",
       skorObjektif:Number(p.nilai||0), skorEsai:"",
-      nilaiAkhir: adaEsai ? "" : Number(p.nilai||0),
+      nilaiAkhir: (adaEsai || adaIsian) ? "" : Number(p.nilai||0),
       token:p.token||"", waktu, adaEsai: adaEsai?"TRUE":"FALSE",
       jawabanEsai:p.jawabanEsai||"", detailSkorEsai:"",
       detailJawaban:p.detailJawaban||"",
+      // Isian Singkat (dikoreksi manual guru) — skorObjektif dihitung ulang saat koreksi
+      adaIsian: adaIsian?"TRUE":"FALSE",
+      jawabanIsian:p.jawabanIsian||"", detailSkorIsian:"",
+      poinOtomatis:Number(p.poinOtomatis||0),
+      poinMaksOtomatis:Number(p.poinMaksOtomatis||0),
+      poinMaksIsian:Number(p.poinMaksIsian||0),
     };
     await fsPatch(`${col(ns, "hasil")}/${docId}`, payload);
     return { status:"success", message:"Hasil berhasil disimpan" };
@@ -532,6 +567,22 @@ export async function simpanKoreksiEsai({ nisn, mapel, asesmen, waktu, skorEsai,
       skorEsai: Number(skorEsai||0),
       detailSkorEsai: detailSkorEsai||"",
     }, ["skorEsai","detailSkorEsai"]);
+    return { status:"success", message:"Koreksi berhasil disimpan" };
+  } catch(e) { return { status:"error", message:e.message }; }
+}
+
+// Koreksi gabungan: isian singkat (Benar/Salah) dan/atau uraian (skala 1-10).
+// Hanya field yang dikirim yang diperbarui.
+export async function simpanKoreksiLengkap({ nisn, mapel, asesmen, waktu, skorEsai, detailSkorEsai, detailSkorIsian, skorObjektif }, ns = "") {
+  try {
+    const docId = hasilDocId(nisn, mapel, asesmen, waktu);
+    const data = {}; const mask = [];
+    if (skorEsai !== undefined)        { data.skorEsai = Number(skorEsai||0); mask.push("skorEsai"); }
+    if (detailSkorEsai !== undefined)  { data.detailSkorEsai = detailSkorEsai||""; mask.push("detailSkorEsai"); }
+    if (detailSkorIsian !== undefined) { data.detailSkorIsian = detailSkorIsian||""; mask.push("detailSkorIsian"); }
+    if (skorObjektif !== undefined)    { data.skorObjektif = Number(skorObjektif||0); mask.push("skorObjektif"); }
+    if (mask.length === 0) return { status:"success", message:"Tidak ada perubahan" };
+    await fsPatch(`${col(ns, "hasil")}/${docId}`, data, mask);
     return { status:"success", message:"Koreksi berhasil disimpan" };
   } catch(e) { return { status:"error", message:e.message }; }
 }
