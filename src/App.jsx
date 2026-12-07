@@ -488,7 +488,7 @@ async function unduhPDF({ siswa, hasilAkhir, soalList, jawabanSiswa, namaGuru, n
   });
   y += 4;
   checkY(32);
-  const predikat = hasilAkhir.adaIsian ? "Nilai Sementara (soal otomatis)" : getKriteria(hasilAkhir.nilai);
+  const predikat = hasilAkhir.adaIsian ? "Nilai Sementara (isian belum dikoreksi)" : getKriteria(hasilAkhir.nilai);
   const nilaiRGB = hasilAkhir.nilai >= 75 ? [22,163,74] : hasilAkhir.nilai >= 50 ? [217,119,6] : [220,38,38];
   doc.setDrawColor(...nilaiRGB); doc.setLineWidth(0.8);
   doc.roundedRect(margin, y, colW, 28, 3, 3, "D");
@@ -5351,7 +5351,9 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
   const kirimHasilKeServer = useCallback(async (payload) => {
     setSyncStatus("mengirim");
     try {
-      await FS.simpanHasil(payload, nsEfektif);
+      // simpanHasil tidak melempar error, melainkan mengembalikan {status:"error"} → wajib dicek
+      const res = await FS.simpanHasil(payload, nsEfektif);
+      if (!res || res.status !== "success") throw new Error(res?.message || "Gagal menyimpan");
       setSyncStatus("terkirim");
       clearProgresUjian(progKey);
     } catch {
@@ -5520,7 +5522,11 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
     if (submitted) return;
     clearInterval(timerRef.current);
     const hh = hitungNilai();
-    const { nilai, didapatPoint, totalPoint, detail, adaEsai, adaIsian } = hh;
+    const { didapatPoint, totalPoint, detail, adaEsai, adaIsian } = hh;
+    // Nilai yang tampil di siswa = nilai di rekap guru: isian dihitung 0 sampai guru mengoreksi
+    const nilai = adaIsian
+      ? skorObjektifGabungan({ poinOtomatis: hh.poinOtomatis, poinMaksOtomatis: hh.poinMaksOtomatis, poinMaksIsian: hh.poinMaksIsian, dapatIsian: 0 })
+      : hh.nilai;
     const hasil = { nilai, didapatPoint, totalPoint, detail, adaEsai, adaIsian, poinOtomatis: hh.poinOtomatis, poinMaksOtomatis: hh.poinMaksOtomatis, poinMaksIsian: hh.poinMaksIsian };
     setHasilAkhir(hasil);
     setSubmitted(true);
@@ -5537,10 +5543,7 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
     // Simpan detail jawaban per soal agar bisa dipakai untuk PDF guru
     const detailJawaban = {};
     soalList.forEach(s => { detailJawaban[s.id] = { jawaban: jawaban[s.id]||[], jenis: s.jenisSoal, soal: s.soal||"", opsi: s.opsi||"[]", pilihan: s.pilihan||"[]", jawabanBenar: s.jawabanBenar||"[]", kunci: s.jawabanReferensi||"", point: s.point||0 }; });
-    // Nilai di server: isian yang belum dikoreksi dihitung 0 sampai guru mengoreksi
-    const nilaiServer = adaIsian
-      ? skorObjektifGabungan({ poinOtomatis: hh.poinOtomatis, poinMaksOtomatis: hh.poinMaksOtomatis, poinMaksIsian: hh.poinMaksIsian, dapatIsian: 0 })
-      : nilai;
+    const nilaiServer = nilai;
     const payload = {
       nama: siswa.nama, nisn: siswa.nisn, noAbsen: siswa.noAbsen,
       mapel: siswa.mapel, asesmen: siswa.asesmen,
@@ -5664,11 +5667,11 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
     return (
       <div className="max-w-md mx-auto px-4 py-8">
         <div className="bg-white shadow-xl overflow-hidden" style={{ border: "2px solid #003082", borderRadius: "0" }}>
-          <div style={{ background: hasilAkhir.nilai >= 75 ? "linear-gradient(135deg,#16a34a,#15803d)" : hasilAkhir.nilai >= 50 ? "linear-gradient(135deg,#d97706,#b45309)" : "linear-gradient(135deg,#CC0000,#8B0000)", padding: "32px 24px", textAlign: "center", borderBottom: "4px solid #003082" }}>
-            <div className="text-6xl mb-3">{hasilAkhir.nilai >= 75 ? "🎉" : hasilAkhir.nilai >= 50 ? "👍" : "📚"}</div>
+          <div style={{ background: hasilAkhir.adaIsian ? "linear-gradient(135deg,#003082,#001f5c)" : hasilAkhir.nilai >= 75 ? "linear-gradient(135deg,#16a34a,#15803d)" : hasilAkhir.nilai >= 50 ? "linear-gradient(135deg,#d97706,#b45309)" : "linear-gradient(135deg,#CC0000,#8B0000)", padding: "32px 24px", textAlign: "center", borderBottom: "4px solid #003082" }}>
+            <div className="text-6xl mb-3">{hasilAkhir.adaIsian ? "✍️" : hasilAkhir.nilai >= 75 ? "🎉" : hasilAkhir.nilai >= 50 ? "👍" : "📚"}</div>
             <p className="text-white/80 text-sm font-medium uppercase tracking-widest">{hasilAkhir.adaIsian ? "Nilai Sementara" : "Nilai Kamu"}</p>
             <p className="text-7xl font-black text-white" style={{ fontFamily: "'Georgia', serif" }}>{hasilAkhir.adaIsian && !hasilAkhir.poinMaksOtomatis ? "—" : hasilAkhir.nilai}</p>
-            {hasilAkhir.adaIsian && <p className="text-white/80 text-xs mt-1">dari soal yang dinilai otomatis</p>}
+            {hasilAkhir.adaIsian && <p className="text-white/80 text-xs mt-1">belum termasuk isian singkat; akan naik setelah guru mengoreksi</p>}
           </div>
           <div className="p-6 space-y-4">
             <p className="font-black text-slate-800 text-lg text-center uppercase tracking-wide">{siswa.nama}</p>
@@ -5703,7 +5706,7 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
             )}
             {hasilAkhir.adaIsian && (
               <div className="p-3 text-xs text-center" style={{ background: "#fdf2f8", border: "1px solid #f9a8d4", color: "#9d174d", borderRadius: "0" }}>
-                ✍️ <strong>Ada soal isian singkat</strong> — jawabanmu dikoreksi oleh guru. Nilai akhir diumumkan setelah guru selesai mengoreksi.
+                ✍️ <strong>Ada soal isian singkat</strong> — jawabanmu dikoreksi oleh guru. Nilai di atas belum menghitung isian, jadi akan naik setelah guru selesai mengoreksi.
               </div>
             )}
             {hasilAkhir.adaEsai && (
