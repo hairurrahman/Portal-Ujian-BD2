@@ -177,6 +177,10 @@ function hasilDocId(nisn, mapel, asesmen, waktu) {
   const safe = (s) => String(s).replace(/[^a-zA-Z0-9]/g,"_");
   return `${safe(nisn)}_${safe(mapel)}_${safe(asesmen)}_${safe(waktu)}`.substring(0,200);
 }
+function sesiDocId(nisn, mapel, asesmen) {
+  const safe = (s) => String(s).replace(/[^a-zA-Z0-9]/g,"_");
+  return `${safe(String(nisn).trim())}_${safe(mapel)}_${safe(asesmen)}`.substring(0,200);
+}
 
 // ── Default data ──────────────────────────────────────────────────
 const DEFAULT_MAPEL = [
@@ -584,6 +588,55 @@ export async function simpanKoreksiLengkap({ nisn, mapel, asesmen, waktu, skorEs
     if (mask.length === 0) return { status:"success", message:"Tidak ada perubahan" };
     await fsPatch(`${col(ns, "hasil")}/${docId}`, data, mask);
     return { status:"success", message:"Koreksi berhasil disimpan" };
+  } catch(e) { return { status:"error", message:e.message }; }
+}
+
+// ================================================================
+// SESI UJIAN TERKUNCI — per kelas (ns)
+// Hanya status kunci + log pelanggaran yang disimpan di server (kecil).
+// Jawaban siswa TETAP di localStorage perangkat siswa.
+// status: "terkunci" | "disetujui" | "ditolak" | "dilanjutkan"
+// ================================================================
+export async function kunciSesi({ nisn, nama, noAbsen, mapel, asesmen, jenis, lamaDetik, soalKe, totalSoal, log }, ns = "") {
+  try {
+    await fsPatch(`${col(ns, "sesi")}/${sesiDocId(nisn, mapel, asesmen)}`, {
+      nisn: String(nisn).trim(), nama: nama || "", noAbsen: String(noAbsen || ""),
+      mapel, asesmen,
+      status: "terkunci",
+      jenis: jenis || "", lamaDetik: Number(lamaDetik) || 0,
+      soalKe: Number(soalKe) || 0, totalSoal: Number(totalSoal) || 0,
+      log: JSON.stringify(log || []),
+      dikunciPada: new Date().toLocaleString("id-ID"),
+      diputuskanPada: "",
+    });
+    return { status:"success" };
+  } catch(e) { return { status:"error", message:e.message }; }
+}
+export async function getSesi({ nisn, mapel, asesmen }, ns = "") {
+  try {
+    const doc = await fsGet(`${col(ns, "sesi")}/${sesiDocId(nisn, mapel, asesmen)}`);
+    return { status:"success", data: doc || null };
+  } catch(e) { return { status:"error", message:e.message }; }
+}
+export async function getDaftarSesi(ns = "") {
+  try {
+    const docs = await fsList(col(ns, "sesi"));
+    return { status:"success", data: docs };
+  } catch(e) { return { status:"error", message:e.message }; }
+}
+export async function putuskanSesi({ nisn, mapel, asesmen, status }, ns = "") {
+  try {
+    const path = `${col(ns, "sesi")}/${sesiDocId(nisn, mapel, asesmen)}`;
+    const doc = await fsGet(path);
+    if (!doc) return { status:"error", message:"Data sesi tidak ditemukan." };
+    await fsPatch(path, { status, diputuskanPada: new Date().toLocaleString("id-ID") }, ["status","diputuskanPada"]);
+    return { status:"success" };
+  } catch(e) { return { status:"error", message:e.message }; }
+}
+export async function hapusSesi({ nisn, mapel, asesmen }, ns = "") {
+  try {
+    await fsDelete(`${col(ns, "sesi")}/${sesiDocId(nisn, mapel, asesmen)}`);
+    return { status:"success" };
   } catch(e) { return { status:"error", message:e.message }; }
 }
 

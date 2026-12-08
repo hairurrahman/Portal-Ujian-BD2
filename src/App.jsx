@@ -3620,6 +3620,42 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
   const [konfirmHapusSemua, setKonfirmHapusSemua] = useState(false);
   const [deletingSemua, setDeletingSemua] = useState(false);
   const [progressHapusSemua, setProgressHapusSemua] = useState({ total: 0, done: 0 });
+  const [sesiList, setSesiList] = useState([]);
+  const [sesiBusy, setSesiBusy] = useState("");
+
+  const muatSesi = async () => {
+    try {
+      const r = await FS.getDaftarSesi(ns);
+      if (r.status === "success") setSesiList((r.data || []).filter(d => d.status === "terkunci" || d.status === "ditolak"));
+    } catch {}
+  };
+  useEffect(() => {
+    muatSesi();
+    const iv = setInterval(muatSesi, 30000);
+    return () => clearInterval(iv);
+  }, [ns]);
+
+  const putuskanSesiGuru = async (d, status) => {
+    const kunci = `${d.nisn}|${d.mapel}|${d.asesmen}`;
+    setSesiBusy(kunci);
+    try {
+      const r = await FS.putuskanSesi({ nisn: d.nisn, mapel: d.mapel, asesmen: d.asesmen, status }, ns);
+      if (r.status === "success") {
+        addToast(status === "disetujui" ? "✅ Disetujui. Siswa bisa login ulang." : "Ditolak. Siswa didiskualifikasi.", "success");
+        muatSesi();
+      } else addToast(r.message || "Gagal", "error");
+    } catch { addToast("Gagal terhubung", "error"); }
+    finally { setSesiBusy(""); }
+  };
+  const izinkanUlangSesi = async (d) => {
+    setSesiBusy(`${d.nisn}|${d.mapel}|${d.asesmen}`);
+    try {
+      const r = await FS.hapusSesi({ nisn: d.nisn, mapel: d.mapel, asesmen: d.asesmen }, ns);
+      if (r.status === "success") { addToast("Siswa boleh mengulang ujian dari awal.", "success"); muatSesi(); }
+      else addToast(r.message || "Gagal", "error");
+    } catch { addToast("Gagal terhubung", "error"); }
+    finally { setSesiBusy(""); }
+  };
 
   const handleHapusSemuaFiltered = async () => {
     if (filtered.length === 0) return;
@@ -3796,6 +3832,43 @@ function TabRekap({ scriptUrl, addToast, mapelList, asesmenList, ns="", settings
 
   return (
     <div className="space-y-5">
+      {sesiList.length > 0 && (
+        <div className="p-4 space-y-3" style={{ background: "#fffbeb", border: "2px solid #f59e0b", borderRadius: "0" }}>
+          <div className="flex items-center justify-between">
+            <h3 className="font-black uppercase tracking-wide text-sm" style={{ color: "#92400e" }}>🔒 Sesi Terkunci ({sesiList.length})</h3>
+            <button onClick={muatSesi} className={btn("slate")}>🔄</button>
+          </div>
+          {sesiList.map(d => {
+            const kunci = `${d.nisn}|${d.mapel}|${d.asesmen}`;
+            const log = safeJSON(d.log, []);
+            return (
+              <div key={kunci} className="bg-white p-3 text-sm space-y-2" style={{ border: "1px solid #fcd34d" }}>
+                <div className="flex justify-between flex-wrap gap-2">
+                  <div>
+                    <p className="font-bold text-slate-800">{d.nama} <span className="text-slate-400 font-normal">· {d.nisn}</span></p>
+                    <p className="text-xs text-slate-500">{d.mapel} — {d.asesmen} · berhenti di soal {d.soalKe}/{d.totalSoal}</p>
+                    <p className="text-xs text-slate-500">Penyebab: <strong>{d.jenis}</strong>{Number(d.lamaDetik) ? ` (${d.lamaDetik} detik)` : ""} · {d.dikunciPada}</p>
+                  </div>
+                  <div className="flex gap-2 items-start">
+                    {d.status === "terkunci" ? (<>
+                      <button disabled={sesiBusy === kunci} onClick={() => putuskanSesiGuru(d, "disetujui")} className={btn("green") + " disabled:opacity-50"}>✅ Setujui</button>
+                      <button disabled={sesiBusy === kunci} onClick={() => putuskanSesiGuru(d, "ditolak")} className={btn("red") + " disabled:opacity-50"}>❌ Tolak</button>
+                    </>) : (<>
+                      <span className="text-xs font-bold text-red-600 py-2">Ditolak</span>
+                      <button disabled={sesiBusy === kunci} onClick={() => izinkanUlangSesi(d)} className={btn("slate") + " disabled:opacity-50"}>Izinkan Ulang</button>
+                    </>)}
+                  </div>
+                </div>
+                {log.length > 0 && (
+                  <div className="text-xs text-slate-500 bg-slate-50 p-2">
+                    {log.map((l, i) => <div key={i}>{l.jam} · {l.jenis} · {l.lama}s · soal {l.soal}{l.dikunci ? " 🔒" : ""}</div>)}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <h2 className="text-xl font-black uppercase tracking-wide" style={{ color: "#003082" }}>Rekap Hasil Ujian</h2>
@@ -4790,6 +4863,33 @@ function HalamanSiswa({ onMulaiUjian, onGuruMode, onAdminMode, mapelList = DEFAU
     } catch {
       // Jika gagal fetch, biarkan lanjut
     }
+    // Cek status kunci dari guru
+    try {
+      const progKeyLokal = progresKeyUjian({ token, nisn }, nsFound);
+      const lokal = loadProgresUjian(progKeyLokal);
+      const rs = await FS.getSesi({ nisn: nisn.trim(), mapel, asesmen }, nsFound);
+      if (rs.status === "success") {
+        const sesi = rs.data;
+        if (sesi && sesi.status === "terkunci") { setErr("Ujianmu sedang dikunci dan menunggu persetujuan guru. Hubungi gurumu."); setLoginLoading(false); return; }
+        if (sesi && sesi.status === "ditolak") {
+          clearProgresUjian(progKeyLokal);
+          setErr("Permintaan lanjut ujianmu ditolak guru dan jawaban tersimpan sudah dihapus. Hubungi gurumu.");
+          setLoginLoading(false); return;
+        }
+        if (!sesi && lokal?.terkunci && !lokal.kunciTerkirim && lokal.infoKunci) {
+          try { await FS.kunciSesi({ nisn: nisn.trim(), ...lokal.infoKunci }, nsFound); } catch {}
+          setErr("Ujianmu sedang dikunci dan menunggu persetujuan guru. Hubungi gurumu."); setLoginLoading(false); return;
+        }
+      } else if (lokal?.terkunci) {
+        setErr("Tidak bisa memeriksa status kunci. Periksa koneksi internet lalu coba lagi."); setLoginLoading(false); return;
+      }
+    } catch {
+      /* gagal cek: lanjut, kecuali ada kunci lokal */
+      try {
+        const l = loadProgresUjian(progresKeyUjian({ token, nisn }, nsFound));
+        if (l?.terkunci) { setErr("Tidak bisa memeriksa status kunci. Periksa koneksi internet lalu coba lagi."); setLoginLoading(false); return; }
+      } catch {}
+    }
     setLoginLoading(false);
     onMulaiUjian({ nama: namaLookup, nisn, noAbsen: kelasLookup, mapel, asesmen, token, ns: nsFound });
   };
@@ -5294,6 +5394,13 @@ function MatchingQuestion({ premis, pilihan, urutan, value, onChange }) {
   );
 }
 
+// Aturan keluar halaman saat ujian:
+// - keluar < 6 detik (mis. menolak telepon, menekan power sebentar) = peringatan + dicatat
+// - keluar >= 6 detik, atau 3x keluar singkat = ujian DIKUNCI sampai disetujui guru
+const TOLERANSI_MS = 6000;
+const ABAIKAN_MS = 1500; // kedipan sangat singkat dianggap noise, tidak dihitung
+const MAX_KELUAR_SINGKAT = 3;
+
 function progresKeyUjian(siswa, ns) {
   return `ujianProgress_${ns || ""}_${siswa?.token || ""}_${siswa?.nisn || siswa?.nama || ""}`;
 }
@@ -5320,9 +5427,11 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
   const [loading, setLoading] = useState(true);
   const [currentIdx, setCurrentIdx] = useState(() => (saved && !sudahDikumpulkanLokal) ? (saved.currentIdx || 0) : 0);
   const [jawaban, setJawaban] = useState(() => (saved && saved.jawaban) ? saved.jawaban : {});
-  const [tabViolation, setTabViolation] = useState(() => (saved && !sudahDikumpulkanLokal) ? (saved.tabViolation || 0) : 0);
-  const [diskualifikasi, setDiskualifikasi] = useState(false);
-  const [diskualifikasiAlasan, setDiskualifikasiAlasan] = useState("tab");
+  const [keluarSingkat, setKeluarSingkat] = useState(() => (saved && !sudahDikumpulkanLokal) ? (saved.keluarSingkat || 0) : 0);
+  const [terkunci, setTerkunci] = useState(false);
+  const [kunciStatus, setKunciStatus] = useState("idle"); // idle | mengirim | terkirim | gagal
+  const [infoKunci, setInfoKunci] = useState(null);
+  const [showKonfirmKumpul, setShowKonfirmKumpul] = useState(false);
   const durasiDetik = (Number(durasiMenit) || 60) * 60;
   const [waktu, setWaktu] = useState(() => (saved && !sudahDikumpulkanLokal && typeof saved.waktu === "number") ? saved.waktu : durasiDetik);
   const [submitted, setSubmitted] = useState(sudahDikumpulkanLokal);
@@ -5330,7 +5439,10 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
   // Status pengiriman hasil ke server: idle | mengirim | gagal | terkirim
   const [syncStatus, setSyncStatus] = useState("idle");
   const timerRef = useRef(null);
-  const MAX_VIOLATION = 3;
+  const waktuRef = useRef(waktu);
+  waktuRef.current = waktu;
+  const snapRef = useRef({});   // salinan state terbaru, dibaca oleh listener/timer
+  const aksiRef = useRef({});   // fungsi terbaru (kunci, submit, dst.), dipanggil dari listener/timer
   // Kotak stimulus (lipat/stabilo per stimulus), ukuran huruf, dan urutan acak pilihan menjodohkan
   const [stimUI, setStimUI] = useState({});
   const [stimFont, setStimFont] = useState(1);
@@ -5344,7 +5456,9 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
 
   const [showKonfirmasi, setShowKonfirmasi] = useState(!saved);
   const [ujianDimulai, setUjianDimulai] = useState(!!saved);
-  const violationCountRef = useRef((saved && !sudahDikumpulkanLokal) ? (saved.tabViolation || 0) : 0);
+  const keluarSingkatRef = useRef((saved && !sudahDikumpulkanLokal) ? (saved.keluarSingkat || 0) : 0);
+  const logRef = useRef((saved && !sudahDikumpulkanLokal && Array.isArray(saved.logPelanggaran)) ? saved.logPelanggaran : []);
+  const pernahKunciRef = useRef(!!(saved && saved.pernahKunci));
 
   // Kirim hasil ke server. Progres lokal HANYA dihapus jika benar-benar sukses;
   // kalau gagal, jawaban & payload tetap tersimpan supaya bisa dikirim ulang.
@@ -5356,10 +5470,12 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
       if (!res || res.status !== "success") throw new Error(res?.message || "Gagal menyimpan");
       setSyncStatus("terkirim");
       clearProgresUjian(progKey);
+      // Bersihkan catatan kunci di server (jika sesi ini pernah dikunci)
+      if (pernahKunciRef.current) FS.hapusSesi({ nisn: String(siswa.nisn).trim(), mapel: siswa.mapel, asesmen: siswa.asesmen }, nsEfektif);
     } catch {
       setSyncStatus("gagal");
     }
-  }, [nsEfektif, progKey]);
+  }, [nsEfektif, progKey, siswa]);
 
   // Saat komponen dibuka: kalau ada hasil yang sudah dihitung tapi belum terkonfirmasi
   // terkirim (mis. sebelumnya jaringan putus tepat saat submit), coba kirim ulang otomatis.
@@ -5368,7 +5484,14 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
     if (sudahDikumpulkanLokal && saved?.payloadKirim) {
       kirimHasilKeServer(saved.payloadKirim);
     } else if (saved && !sudahDikumpulkanLokal) {
-      addToast("Jawaban sebelumnya berhasil dipulihkan dari perangkat ini.", "success");
+      if (saved.terkunci) {
+        // Gerbang login sudah lolos = guru menyetujui → lanjutkan dari soal terakhir dengan sisa waktu yang dibekukan
+        saveProgresUjian(progKey, { ...saved, terkunci: false, kunciTerkirim: false, infoKunci: null, savedAt: Date.now() });
+        FS.putuskanSesi({ nisn: String(siswa.nisn).trim(), mapel: siswa.mapel, asesmen: siswa.asesmen, status: "dilanjutkan" }, nsEfektif);
+        addToast("Ujian dilanjutkan dari soal terakhir. Tetap fokus ya!", "success");
+      } else {
+        addToast("Jawaban sebelumnya berhasil dipulihkan dari perangkat ini.", "success");
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -5404,7 +5527,18 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
       setLoading(true);
       try {
         const data = await FS.getSoal({ mapel:siswa.mapel, asesmen:siswa.asesmen, token:siswa.token }, nsEfektif);
-        if (data.status === "success" && data.soal?.length > 0) setSoalList(data.soal);
+        if (data.status === "success" && data.soal?.length > 0) {
+          let list = data.soal;
+          // Soal diacak server tiap dimuat → pulihkan urutan yang tersimpan agar "soal 11" tetap soal yang sama
+          const urut = (saved && !sudahDikumpulkanLokal) ? saved.urutanSoal : null;
+          if (Array.isArray(urut) && urut.length > 0) {
+            const peta = new Map(list.map(s => [s.id, s]));
+            const terurut = urut.map(id => peta.get(id)).filter(Boolean);
+            const dipakai = new Set(terurut.map(s => s.id));
+            list = [...terurut, ...list.filter(s => !dipakai.has(s.id))];
+          }
+          setSoalList(list);
+        }
         else { addToast(data.message || "Soal tidak tersedia.", "error"); setLoading(false); return; }
       } catch { addToast("Gagal terhubung ke server.", "error"); setLoading(false); return; }
       finally { setLoading(false); }
@@ -5415,29 +5549,34 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
   // Autosave: setiap jawaban/posisi/waktu/pelanggaran berubah, simpan ke localStorage
   // supaya kalau koneksi putus / tab reload, siswa tidak perlu mengulang dari awal.
   useEffect(() => {
-    if (!ujianDimulai || submitted || diskualifikasi) return;
+    if (!ujianDimulai || submitted || terkunci) return;
     saveProgresUjian(progKey, {
-      jawaban, currentIdx, waktu, tabViolation,
+      jawaban, currentIdx, waktu, keluarSingkat,
+      logPelanggaran: logRef.current,
+      pernahKunci: pernahKunciRef.current,
+      // urutan soal disimpan agar saat login ulang posisi "soal ke-N" tetap soal yang sama
+      urutanSoal: soalList.length ? soalList.map(s => s.id) : (saved?.urutanSoal || []),
       submittedLocally: false,
       savedAt: Date.now()
     });
-  }, [jawaban, currentIdx, waktu, tabViolation, ujianDimulai, submitted, diskualifikasi, progKey]);
+  }, [jawaban, currentIdx, waktu, keluarSingkat, soalList, ujianDimulai, submitted, terkunci, progKey]);
 
-  // Timer ujian
+  // Timer ujian — berbasis jam (waktu akhir), bukan hitungan interval, supaya tidak
+  // melambat saat halaman di latar belakang. Auto-submit memakai state terbaru lewat aksiRef.
   useEffect(() => {
-    if (!ujianDimulai || submitted || diskualifikasi) return;
+    if (!ujianDimulai || submitted || terkunci) return;
+    const akhirPada = Date.now() + waktuRef.current * 1000;
     timerRef.current = setInterval(() => {
-      setWaktu(t => {
-        if (t <= 1) { clearInterval(timerRef.current); handleSubmit(true); return 0; }
-        return t - 1;
-      });
+      const sisa = Math.max(0, Math.ceil((akhirPada - Date.now()) / 1000));
+      setWaktu(sisa);
+      if (sisa <= 0) { clearInterval(timerRef.current); aksiRef.current.submit(true); }
     }, 1000);
     return () => clearInterval(timerRef.current);
-  }, [ujianDimulai, submitted, diskualifikasi]);
+  }, [ujianDimulai, submitted, terkunci]);
 
   // === Wake Lock: layar tetap menyala selama ujian ===
   useEffect(() => {
-    if (!ujianDimulai || submitted || diskualifikasi) return;
+    if (!ujianDimulai || submitted || terkunci) return;
     let wakeLock = null;
     const requestWake = async () => {
       try {
@@ -5453,63 +5592,52 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
       document.removeEventListener("visibilitychange", onVisChange);
       if (wakeLock && !wakeLock.released) wakeLock.release().catch(() => {});
     };
-  }, [ujianDimulai, submitted, diskualifikasi]);
+  }, [ujianDimulai, submitted, terkunci]);
 
   // === Deteksi pelanggaran: pindah tab, blur window, split screen ===
   useEffect(() => {
-    if (!ujianDimulai) return;
+    if (!ujianDimulai || submitted || terkunci) return;
 
-    const triggerViolation = (alasan) => {
-      if (submitted || diskualifikasi) return;
-      violationCountRef.current += 1;
-      const count = violationCountRef.current;
-      setTabViolation(count);
-      if (count >= MAX_VIOLATION) {
-        setDiskualifikasiAlasan(alasan);
-        setDiskualifikasi(true);
-        clearInterval(timerRef.current);
-        clearProgresUjian(progKey);
-        addToast("Sesi ujian diakhiri. Kamu telah diskualifikasi!", "error");
-      } else {
-        addToast(`⚠️ Peringatan ${count}/${MAX_VIOLATION}: ${
-          alasan === "tab" ? "Jangan berpindah tab!" :
-          alasan === "blur" ? "Jangan keluar dari halaman ujian!" :
-          "Jangan menggunakan split screen!"
-        }`, "warning");
+    const rasio = () => window.innerWidth / (window.screen.width || window.innerWidth || 1);
+    const rasioAwal = rasio();
+    let mulai = null, jenis = "", sisaSaatKeluar = 0;
+
+    const kondisiKeluar = () => {
+      if (document.hidden) return "tab";
+      if (rasio() < rasioAwal * 0.75) return "split";
+      if (!document.hasFocus()) return "blur";
+      return "";
+    };
+
+    const periksa = () => {
+      const j = kondisiKeluar();
+      const now = Date.now();
+      if (j && mulai === null) { mulai = now; jenis = j; sisaSaatKeluar = waktuRef.current; }
+      else if (j === "tab") jenis = "tab";
+      if (mulai === null) return;
+      const lama = now - mulai;
+      if (lama >= TOLERANSI_MS) {
+        mulai = null;
+        aksiRef.current.kunci(jenis, lama, sisaSaatKeluar);
+      } else if (!j) {
+        mulai = null;
+        if (lama >= ABAIKAN_MS) aksiRef.current.keluarSingkat(jenis, lama);
       }
     };
 
-    // 1. Pindah tab (visibilitychange)
-    const onVisChange = () => {
-      if (document.hidden) triggerViolation("tab");
-    };
-    document.addEventListener("visibilitychange", onVisChange);
-
-    // 2. Keluar browser / minimize / split screen (window blur)
-    const onBlur = () => {
-      // Cek apakah window mengecil (split screen) dengan membandingkan ukuran
-      const isSplit = window.innerWidth < window.screen.width * 0.75;
-      triggerViolation(isSplit ? "split" : "blur");
-    };
-    window.addEventListener("blur", onBlur);
-
-    // 3. Resize window kecil drastis = split screen
-    let lastWidth = window.innerWidth;
-    const onResize = () => {
-      const current = window.innerWidth;
-      if (current < lastWidth * 0.75) {
-        triggerViolation("split");
-      }
-      lastWidth = current;
-    };
-    window.addEventListener("resize", onResize);
-
+    const iv = setInterval(periksa, 500);
+    document.addEventListener("visibilitychange", periksa);
+    window.addEventListener("blur", periksa);
+    window.addEventListener("focus", periksa);
+    window.addEventListener("resize", periksa);
     return () => {
-      document.removeEventListener("visibilitychange", onVisChange);
-      window.removeEventListener("blur", onBlur);
-      window.removeEventListener("resize", onResize);
+      clearInterval(iv);
+      document.removeEventListener("visibilitychange", periksa);
+      window.removeEventListener("blur", periksa);
+      window.removeEventListener("focus", periksa);
+      window.removeEventListener("resize", periksa);
     };
-  }, [ujianDimulai, submitted, diskualifikasi]);
+  }, [ujianDimulai, submitted, terkunci]);
 
 
   const formatWaktu = s => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
@@ -5560,7 +5688,9 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
     // Kalau pengiriman gagal, data ini tetap ada untuk dikirim ulang (manual/otomatis)
     // dan hanya akan dihapus setelah server benar-benar mengonfirmasi sukses.
     saveProgresUjian(progKey, {
-      jawaban, currentIdx, tabViolation,
+      jawaban, currentIdx, keluarSingkat,
+      logPelanggaran: logRef.current,
+      pernahKunci: pernahKunciRef.current,
       submittedLocally: true,
       hasilAkhir: hasil,
       payloadKirim: payload,
@@ -5570,6 +5700,74 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
     await kirimHasilKeServer(payload);
     if (!autoSubmit) addToast("Ujian berhasil dikumpulkan! 🎉", "success");
   };
+
+  // === Kunci ujian (menunggu persetujuan guru) ===
+  const kirimKunci = async (info) => {
+    setKunciStatus("mengirim");
+    try {
+      const res = await FS.kunciSesi({ nisn: String(siswa.nisn).trim(), ...info }, nsEfektif);
+      if (res && res.status === "success") {
+        setKunciStatus("terkirim");
+        const cur = loadProgresUjian(progKey);
+        if (cur) saveProgresUjian(progKey, { ...cur, kunciTerkirim: true });
+      } else setKunciStatus("gagal");
+    } catch (e) { setKunciStatus("gagal"); }
+  };
+
+  const kunciUjian = (jenis, lamaMs, sisaBeku) => {
+    if (submitted || terkunci) return;
+    clearInterval(timerRef.current);
+    const snap = snapRef.current;
+    const entri = {
+      jam: new Date().toLocaleTimeString("id-ID"),
+      jenis,
+      lama: Math.round((lamaMs || 0) / 1000),
+      soal: snap.currentIdx + 1,
+      dikunci: true
+    };
+    logRef.current = [...logRef.current, entri];
+    pernahKunciRef.current = true;
+    const info = {
+      nama: siswa.nama, noAbsen: siswa.noAbsen, mapel: siswa.mapel, asesmen: siswa.asesmen,
+      jenis, lamaDetik: entri.lama, soalKe: snap.currentIdx + 1, totalSoal: snap.soalList.length,
+      log: logRef.current
+    };
+    setWaktu(sisaBeku);
+    setInfoKunci(info);
+    setTerkunci(true);
+    saveProgresUjian(progKey, {
+      jawaban: snap.jawaban, currentIdx: snap.currentIdx, waktu: sisaBeku, keluarSingkat: keluarSingkatRef.current,
+      logPelanggaran: logRef.current, pernahKunci: true,
+      urutanSoal: snap.soalList.map(s => s.id),
+      terkunci: true, kunciTerkirim: false, infoKunci: info,
+      submittedLocally: false, savedAt: Date.now()
+    });
+    kirimKunci(info);
+  };
+
+  const catatKeluarSingkat = (jenis, lamaMs) => {
+    if (submitted || terkunci) return;
+    keluarSingkatRef.current += 1;
+    const n = keluarSingkatRef.current;
+    logRef.current = [...logRef.current, {
+      jam: new Date().toLocaleTimeString("id-ID"), jenis,
+      lama: Math.round(lamaMs / 1000), soal: snapRef.current.currentIdx + 1, dikunci: false
+    }];
+    setKeluarSingkat(n);
+    if (n >= MAX_KELUAR_SINGKAT) kunciUjian("berulang", 0, waktuRef.current);
+    else addToast(`⚠️ Peringatan ${n}/${MAX_KELUAR_SINGKAT}: Jangan keluar dari halaman ujian!`, "warning");
+  };
+
+  snapRef.current = { jawaban, currentIdx, soalList };
+  aksiRef.current = { kunci: kunciUjian, keluarSingkat: catatKeluarSingkat, submit: handleSubmit };
+
+  // Kirim ulang info kunci otomatis saat koneksi kembali
+  useEffect(() => {
+    if (!terkunci || kunciStatus !== "gagal") return;
+    const onOnline = () => { if (infoKunci) kirimKunci(infoKunci); };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [terkunci, kunciStatus, infoKunci]);
 
   const soal = soalList[currentIdx];
   const opsiList = soal ? JSON.parse(soal.opsi || "[]") : [];
@@ -5599,7 +5797,7 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
             <div className="space-y-3 text-sm text-slate-700">
               <div className="flex gap-3 items-start p-3" style={{ background: "#fef2f2", border: "1px solid #fca5a5", borderLeft: "4px solid #CC0000", borderRadius: "0" }}>
                 <span className="text-lg flex-shrink-0">🚫</span>
-                <p><strong className="text-red-700">Dilarang berpindah tab, keluar browser, atau menggunakan split screen</strong> selama ujian berlangsung. Setiap jenis pelanggaran diberi toleransi <strong>{MAX_VIOLATION} kali</strong> — setelah itu sesi ujian langsung diakhiri dan kamu dinyatakan diskualifikasi.</p>
+                <p><strong className="text-red-700">Dilarang berpindah tab, keluar browser, atau menggunakan split screen</strong> selama ujian berlangsung. Jika keluar dari halaman ujian lebih dari <strong>6 detik</strong> (atau keluar sebentar sebanyak <strong>{MAX_KELUAR_SINGKAT} kali</strong>), ujian akan <strong>dikunci</strong> dan harus disetujui guru agar bisa dilanjutkan. Jawabanmu tersimpan di perangkat ini, jadi jangan hapus data browser.</p>
               </div>
               <div className="flex gap-3 items-start p-3" style={{ background: "#eff6ff", border: "1px solid #93c5fd", borderLeft: "4px solid #003082", borderRadius: "0" }}>
                 <span className="text-lg flex-shrink-0">📱</span>
@@ -5632,29 +5830,34 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
     );
   }
 
-  if (diskualifikasi) {
-    const pesanAlasan = {
-      tab: `Kamu terdeteksi berpindah ke tab atau aplikasi lain sebanyak ${MAX_VIOLATION} kali selama sesi ujian berlangsung. Tindakan ini melanggar tata tertib integritas ujian.`,
-      blur: `Kamu terdeteksi keluar dari halaman ujian — misalnya meminimalkan browser atau beralih ke aplikasi lain — sebanyak ${MAX_VIOLATION} kali. Sistem secara otomatis mengakhiri sesimu.`,
-      split: `Kamu terdeteksi menggunakan fitur split screen atau mengubah ukuran jendela browser secara signifikan sebanyak ${MAX_VIOLATION} kali. Hal ini tidak diperkenankan selama ujian berlangsung.`,
-    };
+  if (terkunci) {
+    const soalKe = infoKunci?.soalKe || (currentIdx + 1);
     return (
       <div className="min-h-screen flex items-center justify-center p-4" style={{ background: "linear-gradient(160deg,#1a0000,#3d0000)" }}>
         <div className="bg-white w-full max-w-sm shadow-2xl overflow-hidden text-center" style={{ border: "3px solid #CC0000", borderRadius: "0" }}>
           <div className="py-8 px-6" style={{ background: "linear-gradient(135deg,#CC0000,#8B0000)", borderBottom: "4px solid #003082" }}>
-            <div className="text-6xl mb-3">🚫</div>
-            <h2 className="text-2xl font-black text-white uppercase tracking-widest" style={{ fontFamily: "'Georgia', serif" }}>Sesi Diakhiri</h2>
+            <div className="text-6xl mb-3">🔒</div>
+            <h2 className="text-2xl font-black text-white uppercase tracking-widest" style={{ fontFamily: "'Georgia', serif" }}>Ujian Dikunci</h2>
           </div>
           <div className="p-6 space-y-4">
-            <div className="py-3 px-4" style={{ background: "#fef2f2", border: "1px solid #fca5a5", borderRadius: "0" }}>
-              <p className="font-black text-lg" style={{ color: "#CC0000" }}>DISKUALIFIKASI</p>
-              <p className="text-slate-600 text-sm mt-2 leading-relaxed">
-                {pesanAlasan[diskualifikasiAlasan] || pesanAlasan.tab}
+            <div className="py-3 px-4 text-left" style={{ background: "#fef2f2", border: "1px solid #fca5a5", borderRadius: "0" }}>
+              <p className="text-slate-700 text-sm leading-relaxed">
+                Kamu terdeteksi keluar dari halaman ujian. Jawabanmu sampai soal nomor <strong>{soalKe}</strong> sudah tersimpan di perangkat ini.
+              </p>
+              <p className="text-slate-700 text-sm mt-2 leading-relaxed">
+                <strong>Hubungi gurumu.</strong> Jika disetujui, login lagi dengan NISN dan token yang sama di HP/browser yang sama, dan ujian dilanjutkan dari soal terakhir. Jangan hapus data browser.
               </p>
             </div>
-            <div className="text-xs text-slate-500 p-3 text-left" style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: "0" }}>
-              <p className="font-bold text-slate-700 mb-1">📋 Hasil ujian ini tidak akan tersimpan.</p>
-              <p>Hubungi guru kamu untuk informasi lebih lanjut mengenai tindak lanjut yang akan diberikan.</p>
+            <div className="text-xs p-3 text-left" style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: "0" }}>
+              {kunciStatus === "mengirim" && <p className="text-slate-500">⏳ Mengirim laporan ke guru...</p>}
+              {kunciStatus === "terkirim" && <p className="text-green-700 font-bold">✅ Laporan sudah terkirim ke guru.</p>}
+              {kunciStatus === "gagal" && (
+                <div>
+                  <p className="text-red-600 font-bold mb-2">⚠️ Laporan belum terkirim. Periksa koneksi internet.</p>
+                  <button onClick={() => infoKunci && kirimKunci(infoKunci)} className="w-full text-white font-bold py-2 text-xs uppercase tracking-widest" style={{ background: "#CC0000", borderRadius: "0" }}>Kirim Ulang</button>
+                </div>
+              )}
+              {kunciStatus === "idle" && <p className="text-slate-500">Menyiapkan laporan...</p>}
             </div>
             <button onClick={onSelesai} className="w-full text-white font-bold py-3 text-sm uppercase tracking-widest" style={{ background: "#003082", borderRadius: "0" }}>← Kembali ke Beranda</button>
           </div>
@@ -5758,7 +5961,7 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
           <p className="text-sm font-bold text-slate-800">{siswa.nama}</p>
         </div>
         <div className="flex items-center gap-2">
-          {tabViolation > 0 && <span className="text-xs px-2 py-1 font-bold" style={{ background: "#fff7ed", color: "#b45309", border: "1px solid #f59e0b" }}>⚠️ {tabViolation}/{MAX_VIOLATION}</span>}
+          {keluarSingkat > 0 && <span className="text-xs px-2 py-1 font-bold" style={{ background: "#fff7ed", color: "#b45309", border: "1px solid #f59e0b" }}>⚠️ {keluarSingkat}/{MAX_KELUAR_SINGKAT}</span>}
           <div className={`font-mono font-extrabold text-lg px-3 py-1 ${waktu < 300 ? "animate-pulse" : ""}`} style={{ background: waktu < 300 ? "#fef2f2" : waktu < durasiDetik / 2 ? "#fff7ed" : "#eff6ff", color: waktu < 300 ? "#CC0000" : waktu < durasiDetik / 2 ? "#b45309" : "#003082", border: `2px solid ${waktu < 300 ? "#CC0000" : waktu < durasiDetik / 2 ? "#f59e0b" : "#003082"}`, borderRadius: "0" }}>
             ⏱ {formatWaktu(waktu)}
           </div>
@@ -5980,12 +6183,39 @@ function HalamanUjian({ siswa, addToast, onSelesai, durasiMenit, namaGuru, nipGu
             Berikutnya →
           </button>
         ) : (
-          <button onClick={() => handleSubmit(false)} className="flex-1 text-white font-bold py-3 transition-all shadow-md" style={{ background: "#16a34a", borderRadius: "0" }}>
+          <button onClick={() => setShowKonfirmKumpul(true)} className="flex-1 text-white font-bold py-3 transition-all shadow-md" style={{ background: "#16a34a", borderRadius: "0" }}>
             🏁 Kumpulkan
           </button>
         )}
       </div>
       <p className="text-center text-xs text-slate-400 mt-3">Terjawab: {soalList.filter(s => adaJawaban(jawaban[s.id])).length}/{soalList.length} soal</p>
+
+      {showKonfirmKumpul && (() => {
+        const belum = soalList.map((s, i) => adaJawaban(jawaban[s.id]) ? null : i + 1).filter(Boolean);
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "rgba(0,0,0,0.7)" }}>
+            <div className="bg-white w-full max-w-sm shadow-2xl" style={{ border: "3px solid #003082", borderRadius: "0" }}>
+              <div className="text-center py-5 px-6 text-white" style={{ background: "linear-gradient(135deg,#003082,#001a4d)" }}>
+                <div className="text-4xl mb-2">📝</div>
+                <h3 className="font-black uppercase tracking-widest text-lg">Yakin ingin mengumpulkan jawaban?</h3>
+              </div>
+              <div className="p-5 space-y-3 text-sm text-slate-700">
+                <p className="text-center">Terjawab <strong>{soalList.length - belum.length}/{soalList.length}</strong> soal.</p>
+                {belum.length > 0 && (
+                  <div className="p-3 text-xs" style={{ background: "#fff7ed", border: "1px solid #fcd34d", borderRadius: "0", color: "#92400e" }}>
+                    ⚠️ Soal yang belum dijawab: <strong>{belum.join(", ")}</strong>
+                  </div>
+                )}
+                <p className="text-xs text-slate-500 text-center">Setelah dikumpulkan, jawaban tidak bisa diubah lagi.</p>
+                <div className="flex gap-3 pt-1">
+                  <button onClick={() => setShowKonfirmKumpul(false)} className="flex-1 font-bold py-3 text-sm" style={{ background: "#e2e8f0", color: "#475569", borderRadius: "0" }}>Periksa Lagi</button>
+                  <button onClick={() => { setShowKonfirmKumpul(false); handleSubmit(false); }} className="flex-1 text-white font-bold py-3 text-sm" style={{ background: "#16a34a", borderRadius: "0" }}>Ya, Kumpulkan</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
