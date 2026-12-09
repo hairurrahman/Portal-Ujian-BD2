@@ -4792,16 +4792,21 @@ function HalamanSiswa({ onMulaiUjian, onGuruMode, onAdminMode, mapelList = DEFAU
   const [lookupStatus, setLookupStatus] = useState("");
   const [mapel, setMapel] = useState(mapelList[0]);
   const [asesmen, setAsesmen] = useState(asesmenList[0]);
+  const [nsFound, setNsFound] = useState("");
+  const [mapelKelas, setMapelKelas] = useState(mapelList);
+  const [asesmenKelas, setAsesmenKelas] = useState(asesmenList);
+  // Sebelum NISN ditemukan, ikuti daftar global dari App
+  useEffect(() => { if (!nsFound) { setMapelKelas(mapelList); setAsesmenKelas(asesmenList); } }, [mapelList, asesmenList]);
   const [token, setToken] = useState("");
   const [err, setErr] = useState("");
   const [loginLoading, setLoginLoading] = useState(false);
   const lookupTimer = useRef(null);
 
   // Cari NISN di semua kelas (semua namespace)
-  const [nsFound, setNsFound] = useState("");
   const handleNisnChange = (val) => {
     setNisn(val);
     setNamaLookup(""); setKelasLookup(""); setLookupStatus(""); setNsFound("");
+    setMapelKelas(mapelList); setAsesmenKelas(asesmenList);
     clearTimeout(lookupTimer.current);
     if (val.trim().length < 4) return;
     lookupTimer.current = setTimeout(async () => {
@@ -4840,6 +4845,11 @@ function HalamanSiswa({ onMulaiUjian, onGuruMode, onAdminMode, mapelList = DEFAU
           setKelasLookup(ketemu.kelas);
           setNsFound(ketemu.ns);
           setLookupStatus("found");
+          try {
+            const [mm, aa] = await Promise.all([FS.getAllMapel(ketemu.ns), FS.getAllAsesmen(ketemu.ns)]);
+            if (mm.status === "success" && mm.data?.length) { setMapelKelas(mm.data); setMapel(mm.data[0]); }
+            if (aa.status === "success" && aa.data?.length) { setAsesmenKelas(aa.data); setAsesmen(aa.data[0]); }
+          } catch {}
         } else {
           setLookupStatus("notfound");
         }
@@ -4990,7 +5000,7 @@ function HalamanSiswa({ onMulaiUjian, onGuruMode, onAdminMode, mapelList = DEFAU
                     <svg className="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"></path></svg>
                   </div>
                   <select value={mapel} onChange={e => setMapel(e.target.value)} className="w-full pl-8 pr-1 py-2 bg-transparent border-b-2 text-gray-600 text-[13px] focus:outline-none transition-colors cursor-pointer" style={{ appearance: "none", borderColor: "#003082", borderTop: "none", borderLeft: "none", borderRight: "none" }}>
-                    {mapelList.map(m => <option key={m}>{m}</option>)}
+                    {mapelKelas.map(m => <option key={m}>{m}</option>)}
                   </select>
                 </div>
                 <div className="relative">
@@ -4998,7 +5008,7 @@ function HalamanSiswa({ onMulaiUjian, onGuruMode, onAdminMode, mapelList = DEFAU
                     <svg className="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"></path></svg>
                   </div>
                   <select value={asesmen} onChange={e => setAsesmen(e.target.value)} className="w-full pl-8 pr-1 py-2 bg-transparent border-b-2 text-gray-600 text-[13px] focus:outline-none transition-colors cursor-pointer" style={{ appearance: "none", borderColor: "#003082", borderTop: "none", borderLeft: "none", borderRight: "none" }}>
-                    {asesmenList.map(a => <option key={a}>{a}</option>)}
+                    {asesmenKelas.map(a => <option key={a}>{a}</option>)}
                   </select>
                 </div>
               </div>
